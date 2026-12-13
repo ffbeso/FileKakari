@@ -1671,6 +1671,56 @@ try
             "Legacy session lost its selection without an anchor.");
     }));
 
+    await CheckAsync("explicit-folder-open-reuses-pane-tab-and-view", () => RunOnStaAsync(() =>
+    {
+        var start = new FolderTab(@"C:\Work");
+        var target = new FolderTab(@"C:\History");
+        target.Navigation.Commit(@"C:\Work\Reports", NavigationKind.New);
+        target.State.FilterText = "pdf";
+        target.State.VerticalOffset = 125;
+        target.State.SelectedPaths = [@"C:\Work\Reports\keep.pdf"];
+        var pane = new FolderPane("primary", [start, target]);
+        var bar = new System.Windows.Controls.ListBox { ItemsSource = pane.Tabs, SelectedValuePath = "Id" };
+        bar.SetBinding(System.Windows.Controls.Primitives.Selector.SelectedValueProperty,
+            new System.Windows.Data.Binding(nameof(FolderPane.SelectedTabId))
+            {
+                Source = pane, Mode = System.Windows.Data.BindingMode.TwoWay
+            });
+        var changes = 0;
+        bar.SelectionChanged += (_, _) => changes++;
+        Require(TabOperationsService.TrySelectExistingFolderTab(pane, @"c:/work/old/../reports/"),
+            "Normalized folder path did not match the tab's current location.");
+        Require(pane.ActiveTab == target && bar.SelectedItem == target && changes == 1
+            && pane.Tabs.SequenceEqual([start, target]), "Selection did not reach the tab bar exactly once.");
+        Require(target.Navigation.PeekBack() == @"C:\History" && target.FilterText == "pdf"
+            && target.State.VerticalOffset == 125 && target.State.SelectedPaths.Single() == @"C:\Work\Reports\keep.pdf",
+            "Reusing the tab replaced its view or navigation history.");
+        Require(TabOperationsService.TrySelectExistingFolderTab(pane, target.Navigation.CurrentPath)
+            && changes == 1, "The active tab was unnecessarily reselected.");
+    }));
+
+    await CheckAsync("folder-tab-reuse-stays-local-and-preserves-duplicates", () => RunOnStaAsync(() =>
+    {
+        var left = new FolderPane("primary", [new FolderTab(@"C:\Work")]);
+        var first = new FolderTab(@"\\server\share\Work");
+        var duplicate = new FolderTab(first.Navigation.CurrentPath);
+        var right = new FolderPane("primary", [first, duplicate]) { SelectedTabId = duplicate.Id };
+        Require(!TabOperationsService.TrySelectExistingFolderTab(left, first.Navigation.CurrentPath)
+            && left.Tabs.Count == 1 && right.ActiveTab == duplicate, "A different pane supplied a match.");
+        Require(TabOperationsService.TrySelectExistingFolderTab(right, @"\\SERVER\share\Work\")
+            && right.ActiveTab == duplicate && right.Tabs.Count == 2, "An intentional duplicate lost focus.");
+        foreach (var path in new string?[] { null, "", "Work", "C:", @"C:\Other\Work", "C:\\bad\0name" })
+            Require(!TabOperationsService.TrySelectExistingFolderTab(left, path), "Unexpected folder match.");
+        var root = new FolderTab(@"C:\");
+        var pc = new FolderTab(SpecialLocationService.ThisPcUri);
+        left.Tabs.Add(root);
+        left.Tabs.Add(pc);
+        Require(TabOperationsService.TrySelectExistingFolderTab(left, @"c:\") && left.ActiveTab == root,
+            "Drive root not matched.");
+        Require(TabOperationsService.TrySelectExistingFolderTab(left, SpecialLocationService.ThisPcUri)
+            && left.ActiveTab == pc, "Special location not matched.");
+    }));
+
     await CheckAsync("transfer-undo-requires-complete-unambiguous-batch", () =>
     {
         var undo = new UndoService(new FileOperationService());

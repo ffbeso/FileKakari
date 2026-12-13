@@ -324,7 +324,7 @@ public partial class MainWindow
                     menu.Items.Add(CreateMenuItem(_text.Get("ContextOpenWith"), !isDisconnected, () => OpenWith(selectedEntries[0])));
                 }
                 AddUserCommandsSubMenu(menu, currentPath, selectedEntries, addLeadingSeparator: false);
-                menu.Items.Add(CreateMenuItem(_text.Get("ContextOpenInNewTab"), singleDirectory && !isDisconnected, () => CreateWorkspacePaneSubTabAsync(pane, selectedEntries[0].FullPath, pane.ActiveTab!)));
+                menu.Items.Add(CreateMenuItem(_text.Get("ContextOpenInNewTab"), singleDirectory && !isDisconnected, () => CreateWorkspacePaneSubTabAsync(pane, selectedEntries[0].FullPath, reuseExisting: true)));
             }
             else
             {

@@ -203,7 +203,7 @@ public partial class MainWindow
 
             if (openDirectoryInNewTab || activeTab.IsFolderLocked)
             {
-                await _owner.CreateNewTabAsync(entry.FullPath);
+                await _owner.CreateNewTabAsync(entry.FullPath, reuseExisting: openDirectoryInNewTab);
                 return true;
             }
 

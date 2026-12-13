@@ -2059,7 +2059,7 @@ public partial class MainWindow : Window
         {
             if (openDirectoryInNewTab && selectedEntries[0].IsDirectory)
             {
-                await CreateNewTabAsync(selectedEntries[0].FullPath);
+                await CreateNewTabAsync(selectedEntries[0].FullPath, reuseExisting: true);
                 return;
             }
 
@@ -2827,7 +2827,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        await CreateNewTabAsync(entry.FullPath);
+        await CreateNewTabAsync(entry.FullPath, reuseExisting: true);
     }
 
     private async Task OpenParentAsync()
@@ -5267,18 +5267,18 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task CreateNewTabAsync(string? path = null, FolderTab? sourceTab = null)
+    private async Task CreateNewTabAsync(string? path = null, bool reuseExisting = false)
     {
         if (_activeWorkspaceSession?.IsWorkspace == true)
         {
             if (GetActiveFolderPane() is { } activePane)
             {
-                await CreateWorkspacePaneSubTabAsync(activePane, path, sourceTab);
+                await CreateWorkspacePaneSubTabAsync(activePane, path, reuseExisting: reuseExisting);
             }
             return;
         }
 
-        await CreateNewMainWindowTabAsync(path, sourceTab);
+        await CreateNewMainWindowTabAsync(path);
     }
 
     private async Task CreateNewMainWindowTabAsync(string? path = null, FolderTab? sourceTab = null, bool forceNewTab = false)
@@ -5351,7 +5351,8 @@ public partial class MainWindow : Window
     private async Task CreateWorkspacePaneSubTabAsync(
         FolderPane pane,
         string? path = null,
-        FolderTab? sourceTab = null)
+        FolderTab? sourceTab = null,
+        bool reuseExisting = false)
     {
         if (_activeWorkspaceSession is null)
         {
@@ -5363,6 +5364,7 @@ public partial class MainWindow : Window
         {
             return;
         }
+        if (reuseExisting && TabOperationsService.TrySelectExistingFolderTab(pane, path)) return;
         var paneCurrentPath = activeTab.Navigation.CurrentPath ?? _activeWorkspaceSession.RootPath;
         var paneNewTabPath = _tabOperations.ResolveNewTabPath(path, paneCurrentPath);
 

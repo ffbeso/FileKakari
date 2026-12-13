@@ -1499,6 +1499,7 @@ public partial class MainWindow
         {
             return;
         }
+        if (TabOperationsService.TrySelectExistingFolderTab(pane, path)) return;
         var paneCurrentPath = activeTab.Navigation.CurrentPath ?? _activeWorkspaceSession.RootPath;
         var paneNewTabPath = _tabOperations.ResolveNewTabPath(path, paneCurrentPath);
 

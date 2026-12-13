@@ -21,6 +21,43 @@ internal sealed class TabOperationsService
         _normalizeSortColumn = normalizeSortColumn;
     }
 
+    // Only explicit folder opens use this. Navigation, locked tabs and intentional
+    // duplicates must not change the selected tab behind the user's back.
+    internal static bool TrySelectExistingFolderTab(FolderPane pane, string? requestedPath)
+    {
+        var target = FolderKey(requestedPath);
+        if (target is null) return false;
+
+        bool Matches(FolderTab tab) =>
+            string.Equals(target, FolderKey(tab.Navigation.CurrentPath), StringComparison.OrdinalIgnoreCase);
+
+        // An intentional duplicate may already be active. Leave its view untouched.
+        if (pane.ActiveTab is { } active && Matches(active)) return true;
+        foreach (var tab in pane.Tabs)
+        {
+            if (ReferenceEquals(tab, pane.ActiveTab) || !Matches(tab)) continue;
+            // The subtab bar binds to SelectedTabId and restores the existing view.
+            pane.SelectedTabId = tab.Id;
+            return true;
+        }
+        return false;
+    }
+
+    private static string? FolderKey(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        if (SpecialLocationService.IsSpecialUri(path)) return path;
+        if (!Path.IsPathFullyQualified(path)) return null;
+        try
+        {
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException)
+        {
+            return null;
+        }
+    }
+
     public string ResolveNewTabPath(string? requestedPath, string activePath)
     {
         if (SpecialLocationService.IsSpecialUri(requestedPath ?? ""))

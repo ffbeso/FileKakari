@@ -173,87 +173,37 @@ public partial class MainWindow
 
             if (errorCode == 0 && !userAborted)
             {
-                var undoItems = new List<UndoFileOperationItem>();
-                for (int i = 0; i < items.Count; i++)
+                var undoItems = await Task.Run(() =>
                 {
-                    var item = items[i];
-                    string targetPath;
-                    bool existsBefore = false;
-
-                    if (isSelfCopy)
+                    var verified = new List<UndoFileOperationItem>();
+                    for (var i = 0; i < items.Count && i < executedTargets.Count; i++)
                     {
-                        if (i < executedTargets.Count)
+                        var item = items[i];
+                        var target = executedTargets[i];
+                        if (!isSelfCopy && targetExistBefore.GetValueOrDefault(target)) break;
+                        var undoItem = new UndoFileOperationItem(item.SourcePath, target, item.IsDirectory);
+                        if (operationKind == PendingFileOperationKind.Copy)
                         {
-                            targetPath = executedTargets[i];
-                            existsBefore = false;
-                        }
-                        else
-                        {
-                            continue;
-                        }
-                    }
-                    else
-                    {
-                        if (i < executedTargets.Count)
-                        {
-                            targetPath = executedTargets[i];
-                            targetExistBefore.TryGetValue(targetPath, out existsBefore);
-                        }
-                        else
-                        {
-                            continue;
-                        }
-                    }
-
-                    bool isDirectory = item.IsDirectory;
-                    bool success = false;
-
-                    if (operationKind == PendingFileOperationKind.Copy)
-                    {
-                        if (!existsBefore)
-                        {
-                            if (isDirectory)
+                            undoItem = undoItem.CaptureForDeletion();
+                            if (undoItem.Snapshot is not { } snapshot) break;
+                            if (!item.IsDirectory)
                             {
-                                success = Directory.Exists(targetPath);
-                            }
-                            else
-                            {
-                                if (File.Exists(targetPath))
-                                {
-                                    var targetInfo = new FileInfo(targetPath);
-                                    var sourceInfo = new FileInfo(item.SourcePath);
-                                    success = targetInfo.Length == sourceInfo.Length
-                                        && Math.Abs((targetInfo.LastWriteTimeUtc - sourceInfo.LastWriteTimeUtc).TotalSeconds) < 2;
-                                }
+                                var source = new FileInfo(item.SourcePath);
+                                if (!source.Exists || source.Length != snapshot.Length ||
+                                    Math.Abs((snapshot.WrittenUtc - source.LastWriteTimeUtc).TotalSeconds) >= 2)
+                                    break;
                             }
                         }
-                    }
-                    else // Move
-                    {
-                        if (!existsBefore)
+                        else if (item.IsDirectory
+                            ? !Directory.Exists(target) || Directory.Exists(item.SourcePath)
+                            : !File.Exists(target) || File.Exists(item.SourcePath))
                         {
-                            if (isDirectory)
-                            {
-                                success = Directory.Exists(targetPath) && !Directory.Exists(item.SourcePath);
-                            }
-                            else
-                            {
-                                success = File.Exists(targetPath) && !File.Exists(item.SourcePath);
-                            }
+                            break;
                         }
+                        verified.Add(undoItem);
                     }
-
-                    if (success)
-                    {
-                        undoItems.Add(new UndoFileOperationItem(
-                            item.SourcePath,
-                            targetPath,
-                            isDirectory,
-                            null,
-                            false));
-                    }
-                }
-
+                    return verified;
+                });
                 canUndo = _undoService.RecordTransfer(
                     operationKind == PendingFileOperationKind.Copy ? UndoOperationKind.Copy : UndoOperationKind.Move,
                     items.Count, undoItems);

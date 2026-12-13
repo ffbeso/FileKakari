@@ -842,9 +842,10 @@ public partial class MainWindow
                 await _fileOperationService.CreateTextFileAsync(targetPath);
             }
 
-            _undoService.RecordFileOperation(
-                UndoOperationKind.Create,
-                [new UndoFileOperationItem("", targetPath, isDirectory)]);
+            _undoService.Clear();
+            var created = await Task.Run(() =>
+                new UndoFileOperationItem("", targetPath, isDirectory).CaptureForDeletion());
+            _undoService.RecordFileOperation(UndoOperationKind.Create, [created]);
 
             if (context.IsWorkspace)
             {
@@ -932,12 +933,29 @@ public partial class MainWindow
         _isFileOperationInProgress = true;
         try
         {
-            var pathsToSelect = await _undoService.UndoLastAsync();
-
-            // Reload all visible panes displaying any affected directories
-            foreach (var dir in affectedDirs)
+            IReadOnlyCollection<string> pathsToSelect;
+            var canceled = false;
+            try
             {
-                await ReloadFolderPanesShowingPathAsync(dir, context.Pane);
+                pathsToSelect = await _undoService.UndoLastAsync(path =>
+                    MessageBox.Show(this, _text.Format("UndoConfirmDeletion", path), _text.Get("DeleteConfirmTitle"),
+                        MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes);
+            }
+            catch (OperationCanceledException)
+            {
+                canceled = true;
+                pathsToSelect = [];
+            }
+            finally
+            {
+                // On failure or cancellation an earlier part of the batch may already be complete.
+                foreach (var dir in affectedDirs)
+                    await ReloadFolderPanesShowingPathAsync(dir, context.Pane);
+            }
+            if (canceled)
+            {
+                SetFileOperationStatus(context, _text.Get("UndoCanceled"));
+                return;
             }
 
             // Restore selection for the affected paths in all matching visible panes

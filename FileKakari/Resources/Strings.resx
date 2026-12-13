@@ -346,4 +346,7 @@ Open it once in Word, Excel, or PowerPoint and enable editing, or unblock the fi
   <data name="MissingPathNavigateParent" xml:space="preserve"><value>Go to Parent Folder</value></data>
   <data name="MissingPathRetry" xml:space="preserve"><value>Retry</value></data>
   <data name="MissingPathCloseTab" xml:space="preserve"><value>Close Tab</value></data>
+  <data name="UndoCanceled" xml:space="preserve"><value>Undo stopped. Completed changes have been kept.</value></data>
+  <data name="UndoTargetChanged" xml:space="preserve"><value>The target changed or cannot be verified. Undo stopped. {0}</value></data>
+  <data name="UndoConfirmDeletion" xml:space="preserve"><value>This item may have changed or the folder contains files. Undo will delete this item and all its contents. Continue?&#10;&#10;{0}</value></data>
 </root>

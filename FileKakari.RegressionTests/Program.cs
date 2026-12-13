@@ -1686,6 +1686,30 @@ try
         return Task.CompletedTask;
     });
 
+    await CheckAsync("undo-does-not-delete-changed-targets-without-consent", async () =>
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(fixtures, "undo-protect")).FullName;
+        var file = Path.Combine(folder, "edited.txt");
+        var directory = new UndoFileOperationItem("", folder, true).CaptureForDeletion();
+        File.WriteAllText(file, "original");
+        var copy = new UndoFileOperationItem("source", file, false).CaptureForDeletion();
+        File.AppendAllText(file, "-edited");
+        foreach (var item in new[] { directory, copy })
+        {
+            var undo = new UndoService(new FileOperationService());
+            undo.RecordFileOperation(item.IsDirectory ? UndoOperationKind.Create : UndoOperationKind.Copy, [item]);
+            var asked = false;
+            try
+            {
+                await undo.UndoLastAsync(path => { asked = path == item.CurrentPath; return false; });
+                throw new InvalidOperationException("Expected canceled undo.");
+            }
+            catch (OperationCanceledException) { }
+            Require(asked && undo.LastAction is not null && File.ReadAllText(file) == "original-edited",
+                "Refusing deletion must preserve the target and retry state.");
+        }
+    });
+
     await CheckAsync("undo-retry-after-partial-move", async () =>
     {
         var folder = Path.Combine(fixtures, "undo");

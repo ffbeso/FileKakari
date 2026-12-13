@@ -346,4 +346,7 @@ Word / Excel / PowerPointで一度開き、「編集を有効にする」また�
   <data name="MissingPathNavigateParent" xml:space="preserve"><value>親フォルダへ移動</value></data>
   <data name="MissingPathRetry" xml:space="preserve"><value>再読み込み</value></data>
   <data name="MissingPathCloseTab" xml:space="preserve"><value>タブを閉じる</value></data>
+  <data name="UndoCanceled" xml:space="preserve"><value>取り消しを中断しました。処理済みの項目はそのままです。</value></data>
+  <data name="UndoTargetChanged" xml:space="preserve"><value>対象が変わったか、状態を確認できないため中止しました。{0}</value></data>
+  <data name="UndoConfirmDeletion" xml:space="preserve"><value>対象に変更の可能性があるか、フォルダに中身があります。元に戻すと、以下の項目とその中身を削除します。続けますか？&#10;&#10;{0}</value></data>
 </root>

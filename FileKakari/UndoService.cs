@@ -37,7 +37,8 @@ public sealed class UndoService
         return true;
     }
 
-    public async Task<IReadOnlyCollection<string>> UndoLastAsync()
+    public async Task<IReadOnlyCollection<string>> UndoLastAsync(
+        Func<string, bool>? confirmChangedDeletion = null)
     {
         if (Interlocked.CompareExchange(ref _undoInProgress, 1, 0) != 0) return [];
         try
@@ -64,6 +65,15 @@ public sealed class UndoService
                     {
                         case UndoOperationKind.Copy:
                         case UndoOperationKind.Create:
+                            var observed = await Task.Run(() => UndoDeletionSnapshot.Read(item));
+                            if (observed.NeedsConfirmation(item))
+                            {
+                                if (confirmChangedDeletion?.Invoke(item.CurrentPath) != true)
+                                    throw new OperationCanceledException();
+                                if (observed != await Task.Run(() => UndoDeletionSnapshot.Read(item)))
+                                    throw new System.IO.IOException(AppStrings.Format("UndoTargetChanged", item.CurrentPath));
+                            }
+                            if (!ReferenceEquals(LastAction, action)) throw new OperationCanceledException();
                             await _fileOperationService.DeleteAsync(item.CurrentPath, item.IsDirectory);
                             break;
                         case UndoOperationKind.Move:

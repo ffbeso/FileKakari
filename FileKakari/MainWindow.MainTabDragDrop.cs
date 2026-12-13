@@ -437,6 +437,7 @@ public partial class MainWindow
         var folderDropPath = GetMainTabFolderDropPath(e);
         if (folderDropPath is not null)
         {
+            e.Handled = true;
             var insertTarget = GetMainTabInsertDropTarget(e);
             if (insertTarget.IsInsert)
             {
@@ -452,7 +453,6 @@ public partial class MainWindow
                 e.Effects = DragDropEffects.Link;
                 await CreateNewMainWindowTabAtAsync(folderDropPath, _workspaceSessions.Count);
             }
-            e.Handled = true;
             return;
         }
 
@@ -830,12 +830,14 @@ public partial class MainWindow
             return;
         }
 
+        var sessionBeforeCheck = _activeWorkspaceSession;
         if (!SpecialLocationService.IsSpecialUri(path) && !await _driveAvailabilityService.DirectoryExistsAsync(path))
         {
             SetNormalStatusText(_text.Get("OpenFailedMissing"));
             return;
         }
 
+        if (_isClosingForSave || !ReferenceEquals(sessionBeforeCheck, _activeWorkspaceSession)) return;
         var tab = new FolderTab(path, viewMode: _settingsService.Settings.DisplayMode);
         var session = CreateSinglePaneSession(tab);
         var result = _workspaceController.InsertSession(index, _workspaceSessions, _activeWorkspaceSession, session);

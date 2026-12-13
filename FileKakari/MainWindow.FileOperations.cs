@@ -166,9 +166,13 @@ public partial class MainWindow
         {
             var newName = entry.RenameText.Trim();
             var pane = _activeRenamePane ?? FindPaneContainingEntry(entry) ?? GetActiveFolderPane();
+            var initialTab = pane?.ActiveTab;
+            var initialFolder = initialTab?.Navigation.CurrentPath;
+            bool StillEditing() => !_isClosingForSave && entry.IsRenaming && entry.RenameText.Trim() == newName
+                && ReferenceEquals(entry, _activeRenameEntry) && ReferenceEquals(pane?.ActiveTab, initialTab)
+                && string.Equals(initialTab?.Navigation.CurrentPath, initialFolder, StringComparison.OrdinalIgnoreCase);
             var validationError = await ValidateRenameAsync(entry, newName);
-            if (!entry.IsRenaming || entry.RenameText.Trim() != newName || !ReferenceEquals(entry, _activeRenameEntry))
-                return false;
+            if (!StillEditing()) return false;
             if (validationError is not null)
             {
                 if (validationError.Length == 0)
@@ -221,6 +225,7 @@ public partial class MainWindow
                 return false;
             }
 
+            if (!StillEditing()) return false;
             var targetPath = Path.Combine(tab.Navigation.CurrentPath, newName);
             var originalPath = entry.FullPath;
             try
@@ -232,6 +237,9 @@ public partial class MainWindow
                 entry.IsRenaming = false;
                 ClearActiveRenameEntry(entry);
                 await entry.UpdateAfterRenameAsync(targetPath);
+                if (_isClosingForSave || !ReferenceEquals(pane.ActiveTab, tab)
+                    || !string.Equals(tab.Navigation.CurrentPath, initialFolder, StringComparison.OrdinalIgnoreCase))
+                    return true;
 
                 if (isWorkspace)
                 {
@@ -720,6 +728,12 @@ public partial class MainWindow
             return;
         }
 
+        var preparation = _clipboardPreparation;
+        var sequence = GetClipboardSequenceNumber();
+        bool CanPaste() => !_isClosingForSave && !_isFileOperationInProgress
+            && ReferenceEquals(preparation, _clipboardPreparation) && sequence == GetClipboardSequenceNumber()
+            && ReferenceEquals(context.Pane.ActiveTab, context.Tab)
+            && string.Equals(context.Tab.Navigation.CurrentPath, context.CurrentPath, StringComparison.OrdinalIgnoreCase);
         if (!await EnsureFileOperationPathReadyAsync(context, "paste"))
         {
             return;
@@ -736,9 +750,8 @@ public partial class MainWindow
         ShellVirtualClipboardExtraction? virtualExtraction = null;
 
         // A fast Ctrl+V must never paste an older selection while Ctrl+C is checking a slow share.
-        var preparation = _clipboardPreparation;
         await preparation;
-        if (!ReferenceEquals(preparation, _clipboardPreparation) || _isFileOperationInProgress) return;
+        if (!CanPaste()) return;
         var pending = IsInternalClipboardValid() ? _pendingFileOperation : null;
         if (pending is not null)
         {
@@ -753,6 +766,7 @@ public partial class MainWindow
             {
                 operationKind = GetExternalPreferredDropEffect();
                 var externalItems = await Task.Run(() => FileOperationService.ReadTransferItems(paths));
+                if (!CanPaste()) return;
                 if (externalItems is null)
                 {
                     SetFileOperationStatus(context, _text.Get("PasteFailedSourceMissing"));

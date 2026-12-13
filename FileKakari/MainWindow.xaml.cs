@@ -3871,6 +3871,7 @@ public partial class MainWindow : Window
 
             if (GetWorkspacePaneSubTabFolderDropPath(e) is { } folderPath)
             {
+                e.Handled = true;
                 var insertTarget = GetWorkspacePaneSubTabInsertDropTarget(listBox, targetPane, e);
                 if (insertTarget.IsInsert)
                 {
@@ -3882,7 +3883,6 @@ public partial class MainWindow : Window
                 {
                     e.Effects = DragDropEffects.None;
                 }
-                e.Handled = true;
                 return;
             }
 

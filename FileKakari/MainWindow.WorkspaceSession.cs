@@ -1467,7 +1467,8 @@ public partial class MainWindow
         string path,
         int insertIndex)
     {
-        if (_activeWorkspaceSession is null)
+        var sessionBeforeCheck = _activeWorkspaceSession;
+        if (sessionBeforeCheck is null)
         {
             return;
         }
@@ -1482,7 +1483,8 @@ public partial class MainWindow
             pane.FileList.StatusText = _text.Get("OpenFailedMissing");
             return;
         }
-        if (!ReferenceEquals(pane.ActiveTab, activeTab) || FindSessionContainingPane(pane) is null) return;
+        if (_isClosingForSave || !ReferenceEquals(sessionBeforeCheck, _activeWorkspaceSession)
+            || !ReferenceEquals(pane.ActiveTab, activeTab) || FindSessionContainingPane(pane) is null) return;
         if (TabOperationsService.TrySelectExistingFolderTab(pane, path)) return;
 
         var newTab = _tabOperations.CreateNewTab(path, activeTab);

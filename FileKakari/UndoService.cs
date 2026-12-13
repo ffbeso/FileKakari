@@ -22,7 +22,20 @@ public sealed class UndoService
     }
 
     public void RecordFileOperation(UndoOperationKind kind, IReadOnlyList<UndoFileOperationItem> items) =>
-        LastAction = new FileOperationUndoAction(kind, items.ToArray());
+        LastAction = items.Count == 0 ? null : new FileOperationUndoAction(kind, items.ToArray());
+
+    // A single Ctrl+Z must account for the whole batch, including conflicts and skips.
+    public bool RecordTransfer(UndoOperationKind kind, int requested, IReadOnlyList<UndoFileOperationItem> verified)
+    {
+        if (requested == 0 || verified.Count != requested ||
+            verified.Select(item => item.CurrentPath).Distinct(StringComparer.OrdinalIgnoreCase).Count() != requested)
+        {
+            Clear();
+            return false;
+        }
+        RecordFileOperation(kind, verified);
+        return true;
+    }
 
     public async Task<IReadOnlyCollection<string>> UndoLastAsync()
     {

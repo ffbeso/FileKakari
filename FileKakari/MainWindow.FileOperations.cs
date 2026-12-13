@@ -356,6 +356,7 @@ public partial class MainWindow
             return;
         }
 
+        if (_isFileOperationInProgress) return;
         var confirmMessage = selectedEntries.Count == 1
             ? _text.Format("DeleteConfirmMessage", selectedEntries[0].Name)
             : _text.Format("DeleteConfirmMultipleMessage", selectedEntries.Count);
@@ -381,6 +382,7 @@ public partial class MainWindow
             var deletedCount = selectedEntries.Count;
             var paneItems = GetPaneItems(context.Pane);
             await ReleasePreviewForDeleteTargetsAsync(deleteTargetPaths);
+            _undoService.Clear();
             if (selectedEntries.Count > 1)
             {
                 var hwnd = new WindowInteropHelper(this).Handle;
@@ -423,8 +425,6 @@ public partial class MainWindow
 
             WriteDeleteFlowSnapshot(deleteFlowId, "file-operation-complete-local-remove-complete", context.Pane);
             deletionSucceeded = true;
-
-            _undoService.Clear();
 
             if (context.IsWorkspace)
             {
@@ -822,6 +822,7 @@ public partial class MainWindow
             return;
         }
 
+        if (_isFileOperationInProgress) return;
         _isFileOperationInProgress = true;
         try
         {
@@ -889,6 +890,7 @@ public partial class MainWindow
             return;
         }
 
+        if (_isFileOperationInProgress) return;
         var lastAction = _undoService.LastAction;
         if (lastAction is null)
         {

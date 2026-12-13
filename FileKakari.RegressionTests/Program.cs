@@ -1671,6 +1671,21 @@ try
             "Legacy session lost its selection without an anchor.");
     }));
 
+    await CheckAsync("transfer-undo-requires-complete-unambiguous-batch", () =>
+    {
+        var undo = new UndoService(new FileOperationService());
+        var item = new UndoFileOperationItem("from", "to", false);
+        foreach (var batch in new UndoFileOperationItem[][] { [], [item], [item, item] })
+        {
+            undo.RecordRename("before", "after", false);
+            Require(!undo.RecordTransfer(UndoOperationKind.Move, 2, batch) && undo.LastAction is null,
+                "An incomplete transfer left a stale or partial action.");
+        }
+        Require(undo.RecordTransfer(UndoOperationKind.Move, 1, [item]) && undo.LastAction is not null,
+            "Verified transfer lost its undo.");
+        return Task.CompletedTask;
+    });
+
     await CheckAsync("undo-retry-after-partial-move", async () =>
     {
         var folder = Path.Combine(fixtures, "undo");

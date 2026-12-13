@@ -47,6 +47,7 @@ public partial class MainWindow
             return new List<string>();
         }
 
+        if (_isFileOperationInProgress) return [];
         _isFileOperationInProgress = true;
 
         try
@@ -102,6 +103,9 @@ public partial class MainWindow
                 }
             }
 
+            // Shell may have changed some files even when it reports cancellation or failure.
+            _undoService.Clear();
+            bool canUndo = false;
             List<string> executedTargets;
 
             if (isSelfCopy)
@@ -250,17 +254,16 @@ public partial class MainWindow
                     }
                 }
 
-                if (undoItems.Count > 0)
-                {
-                    _undoService.RecordFileOperation(
-                        operationKind == PendingFileOperationKind.Copy ? UndoOperationKind.Copy : UndoOperationKind.Move,
-                        undoItems);
-                }
+                canUndo = _undoService.RecordTransfer(
+                    operationKind == PendingFileOperationKind.Copy ? UndoOperationKind.Copy : UndoOperationKind.Move,
+                    items.Count, undoItems);
             }
 
             var operationStatus = operationKind == PendingFileOperationKind.Copy
                 ? _text.Format("CopiedMultiple", executedTargets.Count)
                 : _text.Format("MovedMultiple", executedTargets.Count);
+
+            if (!canUndo) operationStatus += " " + _text.Get("UndoUnsupported");
 
             if (refreshActiveFolder)
             {

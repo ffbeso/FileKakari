@@ -692,22 +692,7 @@ public partial class MainWindow
             targetState.SortAscending = true;
         }
 
-        if (!FolderWatchService.CanWatchFolder(targetState.CurrentPath))
-        {
-            await ReloadFolderPaneAsync(pane);
-            if (sender is ListView reloadListView)
-            {
-                UpdateWorkspacePaneColumnHeaders(reloadListView, pane);
-            }
-            else
-            {
-                UpdateWorkspacePaneColumnHeadersForPane(pane);
-            }
-
-            _workspaceLocalState.MarkDirty("sort");
-            return;
-        }
-
+        // Sorting the loaded rows does not require a watcher or a directory refresh.
         if (sender is ListView sortList && await TrySortColumnAsync(pane, targetState, sortList)) return;
 
         var currentOrder = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);

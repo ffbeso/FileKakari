@@ -387,19 +387,7 @@ public partial class MainWindow
             targetState.SortAscending = true;
         }
 
-        if (!FolderWatchService.CanWatchFolder(targetState.CurrentPath))
-        {
-            var pane = FindPaneForState(targetState);
-            if (pane is not null)
-            {
-                await ReloadFolderPaneAsync(pane);
-                UpdateNormalPaneColumnHeaders();
-                UpdateWorkspacePaneColumnHeadersForPane(pane);
-                _workspaceLocalState.MarkDirty("sort");
-                return;
-            }
-        }
-
+        // Sorting the loaded rows does not require a watcher or a directory refresh.
         if (FindPaneForState(targetState) is { } sortPane
             && await TrySortColumnAsync(sortPane, targetState, ItemsList)) return;
 

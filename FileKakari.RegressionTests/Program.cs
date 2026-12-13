@@ -1740,6 +1740,27 @@ try
             && undo.LastAction is null, "Undo repeated a completed step or skipped the tail.");
     });
 
+    await CheckAsync("sort-loaded-unc-rows-without-replacing-view", () => RunOnStaAsync(() =>
+    {
+        const string folder = @"\\example.invalid\share";
+        var rows = new[] { "b.txt", "a.txt", "c.bin" }.Select(name => new FileEntry
+        {
+            FullPath = Path.Combine(folder, name), Name = name, IsDirectory = false, Kind = "file",
+            Size = 1, ModifiedAt = DateTime.Today, CreatedAt = DateTime.Today, AccessedAt = DateTime.Today
+        }).ToArray();
+        var state = new WorkspaceTabState(folder) { SortColumn = "Name", SortAscending = true };
+        var list = new FileListState();
+        list.ReplaceItems(folder, rows, loadedStateId: state.Id);
+        list.ItemsView.Filter = o => ((FileEntry)o).Extension == "txt";
+        var generation = list.LoadGeneration;
+        list.ApplySort(state, true);
+        Require(list.ItemsView.Cast<FileEntry>().SequenceEqual([rows[1], rows[0]]), "Lost filter or ascending order.");
+        state.SortAscending = false;
+        list.ApplySort(state, true);
+        Require(list.ItemsView.Cast<FileEntry>().SequenceEqual([rows[0], rows[1]]) && list.LoadGeneration == generation
+            && list.IsLoadedFor(state.Id, folder), "Descending sort replaced the loaded folder.");
+    }));
+
     await CheckAsync("transfer-undo-requires-complete-unambiguous-batch", () =>
     {
         var undo = new UndoService(new FileOperationService());

@@ -116,12 +116,7 @@ public partial class MainWindow
         targetState.GroupMode = mode;
         _workspaceLocalState.MarkDirty("group-mode");
 
-        if (!FolderWatchService.CanWatchFolder(targetState.CurrentPath) && targetPane is not null)
-        {
-            await ReloadFolderPaneAsync(targetPane);
-            if (IsStale()) return;
-        }
-        else if (ReferenceEquals(targetListView, ItemsList))
+        if (ReferenceEquals(targetListView, ItemsList))
         {
             ApplyTabSort(targetState);
         }

@@ -1710,6 +1710,42 @@ try
         }
     });
 
+    await CheckAsync("undo-directory-shell-collision-abort-and-verification", () =>
+    {
+        var source = Directory.CreateDirectory(Path.Combine(fixtures, "moved", "folder")).FullName;
+        var parent = Directory.CreateDirectory(Path.Combine(fixtures, "original")).FullName;
+        var target = Path.Combine(parent, "folder");
+        File.WriteAllText(target, "keep");
+        try
+        {
+            FileOperationService.RestoreDirectoryViaShell(source, target, (_, _) =>
+                throw new InvalidOperationException("Must not merge or overwrite."));
+            throw new InvalidOperationException("Expected collision.");
+        }
+        catch (IOException) { }
+        Require(File.ReadAllText(target) == "keep", "Original path overwritten.");
+        File.Delete(target);
+        try
+        {
+            FileOperationService.RestoreDirectoryViaShell(source, target, (_, _) => (0, true));
+            throw new InvalidOperationException("Ignored Shell cancellation.");
+        }
+        catch (OperationCanceledException) { }
+        try
+        {
+            FileOperationService.RestoreDirectoryViaShell(source, target, (_, _) => (0, false));
+            throw new InvalidOperationException("Accepted a skipped move.");
+        }
+        catch (IOException) { }
+        FileOperationService.RestoreDirectoryViaShell(source, target, (path, destination) =>
+        {
+            Directory.Move(path, Path.Combine(destination, Path.GetFileName(path)));
+            return (0, false);
+        });
+        Require(Directory.Exists(target) && !Directory.Exists(source), "Wrong restore location.");
+        return Task.CompletedTask;
+    });
+
     await CheckAsync("undo-retry-after-partial-move", async () =>
     {
         var folder = Path.Combine(fixtures, "undo");

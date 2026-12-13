@@ -38,7 +38,7 @@ public sealed class UndoService
     }
 
     public async Task<IReadOnlyCollection<string>> UndoLastAsync(
-        Func<string, bool>? confirmChangedDeletion = null)
+        Func<string, bool>? confirmChangedDeletion = null, IntPtr owner = default)
     {
         if (Interlocked.CompareExchange(ref _undoInProgress, 1, 0) != 0) return [];
         try
@@ -77,7 +77,7 @@ public sealed class UndoService
                             await _fileOperationService.DeleteAsync(item.CurrentPath, item.IsDirectory);
                             break;
                         case UndoOperationKind.Move:
-                            await _fileOperationService.MoveAsync(item.CurrentPath, item.OriginalPath, item.IsDirectory);
+                            await _fileOperationService.RestoreMoveAsync(item, owner);
                             break;
                         default:
                             throw new InvalidOperationException(AppStrings.Get("UndoUnsupported"));

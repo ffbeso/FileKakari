@@ -30,6 +30,45 @@ public sealed class FileOperationService
         return FileSystemOperations.MoveAsync(sourcePath, targetPath, isDirectory);
     }
 
+    internal Task RestoreMoveAsync(UndoFileOperationItem item, IntPtr owner)
+    {
+        if (!item.IsDirectory) return MoveAsync(item.CurrentPath, item.OriginalPath, false);
+        return Task.Run(() =>
+        {
+            var source = item.CurrentPath;
+            var target = item.OriginalPath;
+            if (string.Equals(Path.GetPathRoot(source), Path.GetPathRoot(target), StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    Directory.Move(source, target);
+                    return;
+                }
+                // A mounted volume can share a drive letter with its host.
+                catch (IOException ex) when (ex.HResult == unchecked((int)0x80070011)) { }
+            }
+            RestoreDirectoryViaShell(source, target, (path, parent) =>
+                FileSystemOperations.MoveMultiple(owner, [path], parent));
+        });
+    }
+
+    internal static void RestoreDirectoryViaShell(string source, string target,
+        Func<string, string, (int ErrorCode, bool UserAborted)> move)
+    {
+        // Shell takes an existing destination directory and keeps the item's leaf name.
+        var parent = Path.GetDirectoryName(target);
+        if (parent is null || !Directory.Exists(parent) || !Directory.Exists(source)
+            || !string.Equals(Path.GetFileName(source), Path.GetFileName(target), StringComparison.OrdinalIgnoreCase))
+            throw new IOException(AppStrings.Format("UndoTargetChanged", target));
+        if (File.Exists(target) || Directory.Exists(target))
+            throw new IOException(AppStrings.Get("SameNameExists"));
+
+        var result = move(source, parent);
+        if (result.UserAborted) throw new OperationCanceledException();
+        if (result.ErrorCode != 0 || Directory.Exists(source) || !Directory.Exists(target))
+            throw new IOException(AppStrings.Format("UndoMoveIncomplete", source, target, result.ErrorCode));
+    }
+
     public Task<(int ErrorCode, bool UserAborted)> CopyMultipleAsync(IntPtr hwndOwner, IReadOnlyList<string> sourcePaths, string targetDirectory)
     {
         return Task.Run(() => FileSystemOperations.CopyMultiple(hwndOwner, sourcePaths, targetDirectory));

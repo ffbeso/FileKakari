@@ -939,7 +939,8 @@ public partial class MainWindow
             {
                 pathsToSelect = await _undoService.UndoLastAsync(path =>
                     MessageBox.Show(this, _text.Format("UndoConfirmDeletion", path), _text.Get("DeleteConfirmTitle"),
-                        MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes);
+                        MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes,
+                    new WindowInteropHelper(this).Handle);
             }
             catch (OperationCanceledException)
             {

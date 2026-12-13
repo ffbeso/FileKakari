@@ -54,7 +54,8 @@ public sealed class UndoService
             if (action is not FileOperationUndoAction operation)
                 throw new InvalidOperationException(AppStrings.Get("UndoUnsupported"));
 
-            var remaining = operation.Items.ToList();
+            // Slice a single snapshot instead of shifting and copying the tail on every item.
+            var remaining = new ArraySegment<UndoFileOperationItem>(operation.Items.ToArray());
             var restoredPaths = new List<string>();
             while (remaining.Count > 0)
             {
@@ -82,18 +83,26 @@ public sealed class UndoService
                         default:
                             throw new InvalidOperationException(AppStrings.Get("UndoUnsupported"));
                     }
-                    remaining[0] = item = item with { PrimaryUndoCompleted = true };
-                    var checkpoint = operation with { Items = remaining.ToArray() };
-                    ReplacePending(action, checkpoint);
-                    action = checkpoint;
                 }
 
-                // Keep the checkpoint if restoration fails; a retry must not repeat the delete/move.
                 if (item.ReplacedPath is not null)
-                    await _fileOperationService.MoveAsync(item.ReplacedPath, item.CurrentPath, item.ReplacedIsDirectory);
+                {
+                    try
+                    {
+                        await _fileOperationService.MoveAsync(item.ReplacedPath, item.CurrentPath, item.ReplacedIsDirectory);
+                    }
+                    catch
+                    {
+                        // Only a failed second step needs a partial-item checkpoint.
+                        var retry = remaining.ToArray();
+                        retry[0] = item with { PrimaryUndoCompleted = true };
+                        ReplacePending(action, operation with { Items = retry });
+                        throw;
+                    }
+                }
                 if (operation.Kind == UndoOperationKind.Move) restoredPaths.Add(item.OriginalPath);
-                remaining.RemoveAt(0);
-                UndoAction? next = remaining.Count == 0 ? null : operation with { Items = remaining.ToArray() };
+                remaining = remaining.Slice(1);
+                UndoAction? next = remaining.Count == 0 ? null : operation with { Items = remaining };
                 ReplacePending(action, next);
                 if (next is not null) action = next;
             }

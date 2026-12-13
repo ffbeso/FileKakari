@@ -1721,6 +1721,25 @@ try
             && left.ActiveTab == pc, "Special location not matched.");
     }));
 
+    await CheckAsync("undo-resumes-replacement-before-remaining-items", async () =>
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(fixtures, "undo-checkpoint")).FullName;
+        string At(string name) => Path.Combine(folder, name);
+        var undo = new UndoService(new FileOperationService());
+        File.WriteAllText(At("moved"), "new");
+        File.WriteAllText(At("next"), "next");
+        undo.RecordFileOperation(UndoOperationKind.Move,
+            [new(At("original"), At("moved"), false, At("backup")), new(At("last"), At("next"), false)]);
+        try { await undo.UndoLastAsync(); throw new InvalidOperationException("Expected missing backup."); }
+        catch (IOException) { }
+        Require(undo.LastAction is FileOperationUndoAction { Items: [{ PrimaryUndoCompleted: true }, { PrimaryUndoCompleted: false }] }
+            && File.ReadAllText(At("original")) == "new" && File.Exists(At("next")), "Lost partial-item checkpoint.");
+        File.WriteAllText(At("backup"), "old");
+        await undo.UndoLastAsync();
+        Require(File.ReadAllText(At("moved")) == "old" && File.ReadAllText(At("last")) == "next"
+            && undo.LastAction is null, "Undo repeated a completed step or skipped the tail.");
+    });
+
     await CheckAsync("transfer-undo-requires-complete-unambiguous-batch", () =>
     {
         var undo = new UndoService(new FileOperationService());

@@ -408,7 +408,7 @@ public partial class MainWindow
         {
             var dragItems = GetFileDragItems(e);
             var executableTarget = GetExecutableDropTargetEntry(e);
-            if (dragItems is not null && executableTarget is not null && CanLaunchToolWithFileItems(dragItems, executableTarget))
+            if (dragItems is not null && executableTarget is not null)
             {
                 e.Effects = DragDropEffects.Link;
                 _owner.HighlightFileDropTarget(executableTarget);
@@ -418,7 +418,7 @@ public partial class MainWindow
 
             var targetDirectory = _owner.GetItemsListFileDropTargetDirectory(e);
             dragItems = GetFileOperationDragItems(e);
-            var operationKind = GetFileDropOperationKind(e, targetDirectory);
+            var operationKind = GetFileDropOperationKind(e, targetDirectory, dragItems);
             if (targetDirectory is null || dragItems is null || !_owner.CanDropFileItems(dragItems, targetDirectory, operationKind))
             {
                 e.Effects = DragDropEffects.None;
@@ -452,7 +452,7 @@ public partial class MainWindow
             var dragItems = GetFileDragItems(e);
             var executableTarget = GetExecutableDropTargetEntry(e);
             _owner.ClearFileDropHighlight();
-            if (dragItems is not null && executableTarget is not null && CanLaunchToolWithFileItems(dragItems, executableTarget))
+            if (dragItems is not null && executableTarget is not null)
             {
                 e.Effects = DragDropEffects.Link;
                 e.Handled = true;
@@ -462,7 +462,7 @@ public partial class MainWindow
 
             var targetDirectory = _owner.GetItemsListFileDropTargetDirectory(e);
             dragItems = GetFileOperationDragItems(e);
-            var operationKind = GetFileDropOperationKind(e, targetDirectory);
+            var operationKind = GetFileDropOperationKind(e, targetDirectory, dragItems);
 
             if (targetDirectory is null || dragItems is null || !_owner.CanDropFileItems(dragItems, targetDirectory, operationKind))
             {

@@ -9,12 +9,29 @@ public partial class MainWindow
         IReadOnlyList<FileDragItem> dragItems,
         string targetDirectory,
         PendingFileOperationKind operationKind,
-        bool confirmNonSelfCopy = false)
+        bool confirmNonSelfCopy = false,
+        FolderPane? refreshPane = null,
+        FolderTab? refreshTab = null)
     {
-        var operationItems = dragItems
-            .Select(item => new FileTransferItem(item.SourcePath, item.Name, item.IsDirectory))
-            .ToList();
-        await ExecuteFileTransferAsync(operationItems, targetDirectory, operationKind, confirmNonSelfCopy: confirmNonSelfCopy, refreshPane: GetNormalFolderPane());
+        refreshPane ??= GetNormalFolderPane();
+        IReadOnlyList<FileTransferItem>? operationItems;
+        if (dragItems[0].IsExternal)
+        {
+            var paths = dragItems.Select(item => item.SourcePath).ToArray();
+            operationItems = await Task.Run(() => FileOperationService.ReadTransferItems(paths));
+            if (operationItems is null)
+            {
+                MessageBox.Show(this, _text.Get("PasteFailedSourceMissing"), _text.Get("PasteFailedTitle"),
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+        }
+        else
+        {
+            operationItems = dragItems.Select(item => new FileTransferItem(item.SourcePath, item.Name, item.IsDirectory)).ToArray();
+        }
+        await ExecuteFileTransferAsync(operationItems, targetDirectory, operationKind,
+            confirmNonSelfCopy: confirmNonSelfCopy, refreshPane: refreshPane, refreshTab: refreshTab);
     }
 
     private async Task<List<string>> ExecuteFileTransferAsync(

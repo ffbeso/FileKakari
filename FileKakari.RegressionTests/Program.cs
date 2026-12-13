@@ -1785,6 +1785,20 @@ try
         catch (FileNotFoundException) { }
     });
 
+    await CheckAsync("drag-feedback-path-rules-without-disk-access", () =>
+    {
+        const string source = @"\\example.invalid\share\a";
+        Require(!FileDropPolicy.CanDrop(source, @"\\EXAMPLE.INVALID\share\a\", false)
+            && !FileDropPolicy.CanDrop(source, source + @"\child", true), "Allowed recursive folder drop.");
+        Require(FileDropPolicy.CanDrop(source, source + "bc", true), "Rejected a sibling with the same prefix.");
+        Require(!FileDropPolicy.CanDrop(@"C:\a\f.txt", @"c:\a\", true)
+            && FileDropPolicy.CanDrop(@"C:\a\f.txt", @"c:\a\", false), "Same-folder copy/move rules changed.");
+        Require(FileDropPolicy.CanDrop(@"C:\a", @"D:\", false)
+            && !FileDropPolicy.CanDrop(@"C:\", @"C:\nested", true)
+            && !FileDropPolicy.CanDrop("relative", @"C:\", false), "Unexpected root or relative path behavior.");
+        return Task.CompletedTask;
+    });
+
     await CheckAsync("transfer-undo-requires-complete-unambiguous-batch", () =>
     {
         var undo = new UndoService(new FileOperationService());

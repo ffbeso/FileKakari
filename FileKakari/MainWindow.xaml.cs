@@ -2120,8 +2120,11 @@ public partial class MainWindow : Window
 
         try
         {
+            var toolPath = executableEntry.FullPath;
+            if (!await Task.Run(() => File.Exists(toolPath) && dragItems.All(item => Path.Exists(item.SourcePath))))
+                throw new FileNotFoundException(_text.Get("OpenFailedMissing"));
             var arguments = string.Join(" ", dragItems.Select(item => QuoteProcessArgument(item.SourcePath)));
-            var startInfo = new ProcessStartInfo(executableEntry.FullPath)
+            var startInfo = new ProcessStartInfo(toolPath)
             {
                 Arguments = arguments,
                 UseShellExecute = true
@@ -2192,7 +2195,7 @@ public partial class MainWindow : Window
     {
         if (ActiveNavigation is not { } navigation
             || SpecialLocationService.IsSpecialUri(navigation.CurrentPath)
-            || !Directory.Exists(navigation.CurrentPath))
+            || string.IsNullOrWhiteSpace(navigation.CurrentPath))
         {
             return null;
         }
@@ -2203,8 +2206,7 @@ public partial class MainWindow : Window
     private static string? GetFileDropTargetDirectory(string currentPath, DragEventArgs e)
     {
         if (string.IsNullOrWhiteSpace(currentPath)
-            || SpecialLocationService.IsSpecialUri(currentPath)
-            || !Directory.Exists(currentPath))
+            || SpecialLocationService.IsSpecialUri(currentPath))
         {
             return null;
         }
@@ -2216,8 +2218,7 @@ public partial class MainWindow : Window
             && FileListHitTestService.IsInsideFileNameHitTarget(source))
         {
             if (!string.IsNullOrWhiteSpace(entry.FullPath)
-                && !SpecialLocationService.IsSpecialUri(entry.FullPath)
-                && Directory.Exists(entry.FullPath))
+                && !SpecialLocationService.IsSpecialUri(entry.FullPath))
             {
                 return entry.FullPath;
             }
@@ -2234,8 +2235,7 @@ public partial class MainWindow : Window
             && FileListHitTestService.IsInsideFileNameHitTarget(source))
         {
             if (!string.IsNullOrWhiteSpace(entry.FullPath)
-                && !SpecialLocationService.IsSpecialUri(entry.FullPath)
-                && Directory.Exists(entry.FullPath))
+                && !SpecialLocationService.IsSpecialUri(entry.FullPath))
             {
                 return entry;
             }
@@ -2265,88 +2265,60 @@ public partial class MainWindow : Window
             return dragItems.Any(item => item.IsTabOnly) ? null : dragItems;
         }
 
-        return TryGetExternalFileDropItems(e)?
-            .Select(item => new FileDragItem(item.SourcePath, item.Name, item.IsDirectory))
-            .ToList();
-    }
-
-    private static IReadOnlyList<FileTransferItem>? TryGetExternalFileDropItems(DragEventArgs e)
-    {
-        if (!e.Data.GetDataPresent(DataFormats.FileDrop)
-            || e.Data.GetData(DataFormats.FileDrop) is not string[] paths
-            || paths.Length == 0)
+        return ExternalDragItems.GetValue(e.Data, static data =>
         {
-            return null;
-        }
+            if (!data.GetDataPresent(DataFormats.FileDrop)
+                || data.GetData(DataFormats.FileDrop) is not string[] paths)
+                return [];
 
-        var items = new List<FileTransferItem>(paths.Length);
-        foreach (var path in paths)
-        {
-            var isDirectory = Directory.Exists(path);
-            if (!isDirectory && !File.Exists(path))
+            var candidates = new List<FileDragItem>(paths.Length);
+            foreach (var path in paths)
             {
-                return null;
+                if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return [];
+                var name = Path.GetFileName(Path.TrimEndingDirectorySeparator(path));
+                if (string.IsNullOrWhiteSpace(name)) return [];
+                // External sources have no reliable type until the drop is resolved.
+                candidates.Add(new FileDragItem(path, name, false, IsExternal: true));
             }
-
-            var name = Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-            if (string.IsNullOrWhiteSpace(name))
-            {
-                return null;
-            }
-
-            items.Add(new FileTransferItem(path, name, isDirectory));
-        }
-
-        return items;
+            return candidates;
+        }) is { Count: > 0 } items ? items : null;
     }
 
-    private static FileDragItem? GetSingleExistingDirectoryDragItem(IReadOnlyList<FileDragItem>? dragItems)
-    {
-        if (dragItems is not { Count: 1 })
-        {
-            return null;
-        }
+    // WPF reuses the data object across DragOver events. Do not retain it after the drag.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IDataObject, List<FileDragItem>> ExternalDragItems = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IDataObject, Task<bool>> FolderDragChecks = new();
 
-        var item = dragItems[0];
-        return item.IsDirectory && Directory.Exists(item.SourcePath)
-            ? item
-            : null;
-    }
-
-    private static string? GetSingleExistingDirectoryDropPath(DragEventArgs e)
+    private static string? GetSingleDirectoryDropPath(DragEventArgs e)
     {
         if (e.Data.GetDataPresent(BreadcrumbFolderDragFormat)
-            && e.Data.GetData(BreadcrumbFolderDragFormat) is string breadcrumbPath
-            && IsTabDropDirectoryPath(breadcrumbPath))
-        {
-            return breadcrumbPath;
-        }
+            && e.Data.GetData(BreadcrumbFolderDragFormat) is string breadcrumbPath)
+            return IsTabDropDirectoryPath(breadcrumbPath) ? breadcrumbPath : null;
 
-        if (GetSingleExistingDirectoryDragItem(GetFileDragItems(e)) is { } dragItem
-            && IsTabDropDirectoryPath(dragItem.SourcePath))
-        {
-            return dragItem.SourcePath;
-        }
+        if (GetFileDragItems(e) is { } internalItems)
+            return internalItems is [{ IsDirectory: true } item] && IsTabDropDirectoryPath(item.SourcePath)
+                ? item.SourcePath : null;
 
-        if (!e.Data.GetDataPresent(DataFormats.FileDrop)
-            || e.Data.GetData(DataFormats.FileDrop) is not string[] paths
-            || paths.Length != 1
-            || !IsTabDropDirectoryPath(paths[0]))
-        {
-            return null;
-        }
-
-        return paths[0];
+        if (GetFileOperationDragItems(e) is not [{ } external]) return null;
+        var path = external.SourcePath;
+        // On a tab strip the single-folder gesture opens a tab instead of transferring files.
+        // Drop needs the actual type synchronously to return the correct effect to the shell.
+        if (FolderDragChecks.TryGetValue(e.Data, out var probe) && probe.IsCompletedSuccessfully)
+            return probe.Result ? path : null;
+        if (e.RoutedEvent == DragDrop.DropEvent || e.RoutedEvent == DragDrop.PreviewDropEvent)
+            return Directory.Exists(path) ? path : null;
+        if (probe is null)
+            FolderDragChecks.GetValue(e.Data, _ => Task.Run(() => Directory.Exists(path)));
+        return null;
     }
 
     private static bool IsTabDropDirectoryPath(string path)
     {
         return !string.IsNullOrWhiteSpace(path)
             && !SpecialLocationService.IsSpecialUri(path)
-            && Directory.Exists(path);
+            && Path.IsPathFullyQualified(path);
     }
 
-    private static PendingFileOperationKind GetFileDropOperationKind(DragEventArgs e, string? targetDirectory = null)
+    private static PendingFileOperationKind GetFileDropOperationKind(DragEventArgs e, string? targetDirectory, IReadOnlyList<FileDragItem>? dragItems)
     {
         if (IsExplicitCopyDrop(e))
         {
@@ -2359,21 +2331,7 @@ public partial class MainWindow : Window
 
         if (!string.IsNullOrEmpty(targetDirectory))
         {
-            string? firstSource = null;
-            var dragItems = GetFileDragItems(e);
-            if (dragItems is { Count: > 0 })
-            {
-                firstSource = dragItems[0].SourcePath;
-            }
-            else
-            {
-                var externalItems = TryGetExternalFileDropItems(e);
-                if (externalItems is { Count: > 0 })
-                {
-                    firstSource = externalItems[0].SourcePath;
-                }
-            }
-
+            var firstSource = dragItems is { Count: > 0 } ? dragItems[0].SourcePath : null;
             if (!string.IsNullOrEmpty(firstSource))
             {
                 try
@@ -2409,88 +2367,12 @@ public partial class MainWindow : Window
 
     private bool CanDropFileItems(IReadOnlyList<FileDragItem> dragItems, string targetDirectory, PendingFileOperationKind operationKind)
     {
-        if (!Directory.Exists(targetDirectory))
-        {
-            return false;
-        }
-
-        if (dragItems.Any(item => item.IsTabOnly))
-        {
-            return false;
-        }
-
-        if (dragItems.Count > 0)
-        {
-            var allSameFolder = true;
-            foreach (var item in dragItems)
-            {
-                try
-                {
-                    var itemDir = Path.GetDirectoryName(item.SourcePath);
-                    if (!string.Equals(itemDir, targetDirectory, StringComparison.OrdinalIgnoreCase))
-                    {
-                        allSameFolder = false;
-                        break;
-                    }
-                }
-                catch
-                {
-                    allSameFolder = false;
-                    break;
-                }
-            }
-            if (allSameFolder)
-            {
-                if (operationKind != PendingFileOperationKind.Copy)
-                {
-                    return false;
-                }
-            }
-        }
-
+        if (dragItems.Count == 0 || !Path.IsPathFullyQualified(targetDirectory)) return false;
         foreach (var item in dragItems)
         {
-            // if (string.Equals(item.SourcePath, executableEntry.FullPath, StringComparison.OrdinalIgnoreCase))
-            // {
-            //     return false;
-            // }
-
-            if (!File.Exists(item.SourcePath) && !Directory.Exists(item.SourcePath))
-            {
-                return false;
-            }
-
-            if (item.IsDirectory && IsSameOrChildDirectory(item.SourcePath, targetDirectory, sourceIsDirectory: true))
-            {
-                return false;
-            }
-
-            if (operationKind == PendingFileOperationKind.Move
-                && !item.IsDirectory
-                && IsSameOrChildDirectory(item.SourcePath, targetDirectory, sourceIsDirectory: false))
-            {
-                return false;
-            }
+            if (item.IsTabOnly || !FileDropPolicy.CanDrop(item.SourcePath, targetDirectory,
+                operationKind == PendingFileOperationKind.Move)) return false;
         }
-
-        return true;
-    }
-
-    private static bool CanLaunchToolWithFileItems(IReadOnlyList<FileDragItem> dragItems, FileEntry executableEntry)
-    {
-        if (!IsExternalToolEntry(executableEntry) || !File.Exists(executableEntry.FullPath))
-        {
-            return false;
-        }
-
-        foreach (var item in dragItems)
-        {
-            if (!File.Exists(item.SourcePath) && !Directory.Exists(item.SourcePath))
-            {
-                return false;
-            }
-        }
-
         return true;
     }
 
@@ -2504,27 +2386,6 @@ public partial class MainWindow : Window
         return string.Equals(entry.Extension, "exe", StringComparison.OrdinalIgnoreCase)
             || string.Equals(entry.Extension, "bat", StringComparison.OrdinalIgnoreCase)
             || string.Equals(entry.Extension, "cmd", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool IsSameOrChildDirectory(string sourcePath, string targetDirectory, bool sourceIsDirectory)
-    {
-        var fullTargetDirectory = EnsureTrailingSeparator(Path.GetFullPath(targetDirectory));
-        if (!sourceIsDirectory)
-        {
-            var sourceParent = Path.GetDirectoryName(Path.GetFullPath(sourcePath));
-            return sourceParent is not null
-                && string.Equals(EnsureTrailingSeparator(sourceParent), fullTargetDirectory, StringComparison.OrdinalIgnoreCase);
-        }
-
-        var fullSourceDirectory = EnsureTrailingSeparator(Path.GetFullPath(sourcePath));
-        return fullTargetDirectory.StartsWith(fullSourceDirectory, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string EnsureTrailingSeparator(string path)
-    {
-        return path.EndsWith(Path.DirectorySeparatorChar)
-            ? path
-            : path + Path.DirectorySeparatorChar;
     }
 
     private void HighlightFileDropTarget(FileEntry targetEntry)
@@ -2630,7 +2491,6 @@ public partial class MainWindow : Window
         ClearPendingRenameClick();
         var tabOnlyDrag = SpecialLocationService.IsSpecialUri(state.CurrentPath);
         var dragItems = GetSelectedEntries(pane)
-            .Where(entry => File.Exists(entry.FullPath) || Directory.Exists(entry.FullPath))
             .Where(entry => !tabOnlyDrag || entry.IsDirectory)
             .Select(entry => new FileDragItem(entry.FullPath, entry.Name, entry.IsDirectory, tabOnlyDrag))
             .ToList();
@@ -3703,8 +3563,7 @@ public partial class MainWindow : Window
         if (item?.DataContext is FileEntry { IsDirectory: true } entry
             && FileListHitTestService.IsInsideFileNameHitTarget(hit)
             && !string.IsNullOrWhiteSpace(entry.FullPath)
-            && !SpecialLocationService.IsSpecialUri(entry.FullPath)
-            && Directory.Exists(entry.FullPath))
+            && !SpecialLocationService.IsSpecialUri(entry.FullPath))
         {
             ClearFileDropHighlight();
             HighlightFileDropTarget(listView, entry);
@@ -4031,7 +3890,7 @@ public partial class MainWindow : Window
             {
                 var dragItems = GetFileOperationDragItems(e);
                 var targetDirectory = fileDropTarget.Navigation.CurrentPath;
-                var operationKind = GetFileDropOperationKind(e, targetDirectory);
+                var operationKind = GetFileDropOperationKind(e, targetDirectory, dragItems);
                 if (dragItems is null || !CanDropFileItems(dragItems, targetDirectory, operationKind))
                 {
                     e.Effects = DragDropEffects.None;
@@ -4043,14 +3902,7 @@ public partial class MainWindow : Window
                     ? DragDropEffects.Copy
                     : DragDropEffects.Move;
                 e.Handled = true;
-                var transferItems = dragItems
-                    .Select(item => new FileTransferItem(item.SourcePath, item.Name, item.IsDirectory))
-                    .ToList();
-                await ExecuteFileTransferAsync(
-                    transferItems,
-                    targetDirectory,
-                    operationKind,
-                    refreshActiveFolder: true,
+                await DropFileItemsAsync(dragItems, targetDirectory, operationKind,
                     refreshTab: fileDropTarget,
                     confirmNonSelfCopy: IsExplicitCopyDrop(e),
                     refreshPane: targetPane);
@@ -4074,7 +3926,7 @@ public partial class MainWindow : Window
         if (FindVisualParent<ListBoxItem>(e.OriginalSource as DependencyObject)?.DataContext is not FolderTab tab
             || GetFileOperationDragItems(e) is null
             || SpecialLocationService.IsSpecialUri(tab.Navigation.CurrentPath)
-            || !Directory.Exists(tab.Navigation.CurrentPath))
+            || string.IsNullOrWhiteSpace(tab.Navigation.CurrentPath))
         {
             return null;
         }
@@ -4166,7 +4018,7 @@ public partial class MainWindow : Window
 
     private static string? GetWorkspacePaneSubTabFolderDropPath(DragEventArgs e)
     {
-        if (GetSingleExistingDirectoryDropPath(e) is not { } directoryPath)
+        if (GetSingleDirectoryDropPath(e) is not { } directoryPath)
         {
             return null;
         }
@@ -7833,7 +7685,7 @@ public partial class MainWindow : Window
         return null;
     }
 
-    private sealed record FileDragItem(string SourcePath, string Name, bool IsDirectory, bool IsTabOnly = false);
+    private sealed record FileDragItem(string SourcePath, string Name, bool IsDirectory, bool IsTabOnly = false, bool IsExternal = false);
 
     private sealed record ClosedSubTabState(string PaneId, ClosedTabState TabState);
 

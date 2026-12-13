@@ -465,21 +465,14 @@ public partial class MainWindow
 
             if (!string.IsNullOrWhiteSpace(targetDirectory))
             {
-                var operationKind = GetFileDropOperationKind(e, targetDirectory);
+                var operationKind = GetFileDropOperationKind(e, targetDirectory, dragItems);
                 if (CanDropFileItems(dragItems, targetDirectory, operationKind))
                 {
                     var isCopy = operationKind == PendingFileOperationKind.Copy;
                     e.Effects = isCopy ? DragDropEffects.Copy : DragDropEffects.Move;
                     e.Handled = true;
 
-                    var transferItems = dragItems
-                        .Select(item => new FileTransferItem(item.SourcePath, item.Name, item.IsDirectory))
-                        .ToList();
-                    await ExecuteFileTransferAsync(
-                        transferItems,
-                        targetDirectory,
-                        operationKind,
-                        refreshActiveFolder: true,
+                    await DropFileItemsAsync(dragItems, targetDirectory, operationKind,
                         refreshTab: targetTab,
                         confirmNonSelfCopy: IsExplicitCopyDrop(e),
                         refreshPane: targetPane);
@@ -495,7 +488,7 @@ public partial class MainWindow
 
     private string? GetMainTabFolderDropPath(DragEventArgs e)
     {
-        return GetSingleExistingDirectoryDropPath(e);
+        return GetSingleDirectoryDropPath(e);
     }
 
     private TabInsertDropTarget GetMainTabInsertDropTarget(DragEventArgs e)
@@ -837,9 +830,10 @@ public partial class MainWindow
             return;
         }
 
-        if (!SpecialLocationService.IsSpecialUri(path) && !System.IO.Directory.Exists(path))
+        if (!SpecialLocationService.IsSpecialUri(path) && !await _driveAvailabilityService.DirectoryExistsAsync(path))
         {
-            throw new System.IO.DirectoryNotFoundException(_text.Get("OpenFailedMissing"));
+            SetNormalStatusText(_text.Get("OpenFailedMissing"));
+            return;
         }
 
         var tab = new FolderTab(path, viewMode: _settingsService.Settings.DisplayMode);

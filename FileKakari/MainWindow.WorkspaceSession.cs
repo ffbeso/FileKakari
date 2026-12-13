@@ -1079,7 +1079,7 @@ public partial class MainWindow
         }
 
         var dragItems = GetFileOperationDragItems(e);
-        var operationKind = GetFileDropOperationKind(e, targetDirectory);
+        var operationKind = GetFileDropOperationKind(e, targetDirectory, dragItems);
         if (dragItems is null || !CanDropFileItems(dragItems, targetDirectory, operationKind))
         {
             e.Effects = DragDropEffects.None;
@@ -1136,7 +1136,7 @@ public partial class MainWindow
         }
 
         var dragItems = GetFileOperationDragItems(e);
-        var operationKind = GetFileDropOperationKind(e, targetDirectory);
+        var operationKind = GetFileDropOperationKind(e, targetDirectory, dragItems);
         if (dragItems is null || !CanDropFileItems(dragItems, targetDirectory, operationKind))
         {
             e.Effects = DragDropEffects.None;
@@ -1158,14 +1158,7 @@ public partial class MainWindow
             $"dropTargetPath=\"{targetDirectory}\" " +
             $"refreshAfterDrop=true");
 
-        var transferItems = dragItems
-            .Select(item => new FileTransferItem(item.SourcePath, item.Name, item.IsDirectory))
-            .ToList();
-        await ExecuteFileTransferAsync(
-            transferItems,
-            targetDirectory,
-            operationKind,
-            refreshActiveFolder: true,
+        await DropFileItemsAsync(dragItems, targetDirectory, operationKind,
             refreshTab: pane.ActiveTab,
             confirmNonSelfCopy: IsExplicitCopyDrop(e),
             refreshPane: pane);
@@ -1355,7 +1348,7 @@ public partial class MainWindow
             HideTabInsertIndicator();
             QueueWorkspacePaneSubTabHover(sender, e);
             var dragItems = GetFileOperationDragItems(e);
-            var operationKind = GetFileDropOperationKind(e, fileDropTarget.Navigation.CurrentPath);
+            var operationKind = GetFileDropOperationKind(e, fileDropTarget.Navigation.CurrentPath, dragItems);
             e.Effects = dragItems is not null
                 && CanDropFileItems(dragItems, fileDropTarget.Navigation.CurrentPath, operationKind)
                     ? operationKind == PendingFileOperationKind.Copy
@@ -1484,11 +1477,15 @@ public partial class MainWindow
         {
             return;
         }
+        if (!await _driveAvailabilityService.DirectoryExistsAsync(path))
+        {
+            pane.FileList.StatusText = _text.Get("OpenFailedMissing");
+            return;
+        }
+        if (!ReferenceEquals(pane.ActiveTab, activeTab) || FindSessionContainingPane(pane) is null) return;
         if (TabOperationsService.TrySelectExistingFolderTab(pane, path)) return;
-        var paneCurrentPath = activeTab.Navigation.CurrentPath ?? _activeWorkspaceSession.RootPath;
-        var paneNewTabPath = _tabOperations.ResolveNewTabPath(path, paneCurrentPath);
 
-        var newTab = _tabOperations.CreateNewTab(paneNewTabPath, activeTab);
+        var newTab = _tabOperations.CreateNewTab(path, activeTab);
         SeedNewTabCache(newTab, activeTab);
 
         var clampedIndex = Math.Clamp(insertIndex, 0, pane.Tabs.Count);

@@ -32,8 +32,9 @@ public sealed class FileSystemEnumerator : IFileEnumerator
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var totalStopwatch = Stopwatch.StartNew();
-        var metrics = new EnumerationMetrics();
+        var measure = PerfLog.HasTimingBuffer || PerfLog.IsFileEnabled || Debugger.IsAttached;
+        var totalStopwatch = measure ? Stopwatch.StartNew() : null;
+        var metrics = new EnumerationMetrics(measure);
         var createCount = 0;
         var settings = _getSettings();
         var attributesToSkip = FileAttributes.None;
@@ -62,7 +63,9 @@ public sealed class FileSystemEnumerator : IFileEnumerator
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     createCount++;
+                    totalStopwatch?.Stop();
                     yield return entry;
+                    totalStopwatch?.Start();
                 }
 
                 yield break;
@@ -74,7 +77,9 @@ public sealed class FileSystemEnumerator : IFileEnumerator
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     createCount++;
+                    totalStopwatch?.Stop();
                     yield return entry;
+                    totalStopwatch?.Start();
                 }
 
                 yield break;
@@ -87,15 +92,24 @@ public sealed class FileSystemEnumerator : IFileEnumerator
                 cancellationToken.ThrowIfCancellationRequested();
                 var entry = CreateEntry(item, extraColumnsEnabled, metrics);
                 createCount++;
+                totalStopwatch?.Stop();
                 yield return entry;
+                totalStopwatch?.Start();
             }
         }
         finally
         {
-            totalStopwatch.Stop();
-            var sortKeyMs = metrics.PathSortKeyStopwatch.ElapsedMilliseconds + metrics.EntrySortKeyStopwatch.ElapsedMilliseconds;
-            var rawEnumerateMs = Math.Max(0, totalStopwatch.ElapsedMilliseconds - metrics.CreateStopwatch.ElapsedMilliseconds - metrics.SortStopwatch.ElapsedMilliseconds);
-            PerfLog.Write($"file-enumerate-complete path=\"{path}\" count={createCount} totalMs={totalStopwatch.ElapsedMilliseconds} rawEnumerateMs={rawEnumerateMs} fileEntryCreateMs={metrics.CreateStopwatch.ElapsedMilliseconds} metadataReadMs={metrics.MetadataStopwatch.ElapsedMilliseconds} displayStringMs={metrics.DisplayStringStopwatch.ElapsedMilliseconds} sortMs={metrics.SortStopwatch.ElapsedMilliseconds} sortKeyPrepareMs={sortKeyMs} sortColumn={sortColumn} extraColumns={extraColumnsEnabled}");
+            // Exclude the consumer's Dispatcher/batch waits while the iterator is suspended.
+            if (totalStopwatch is not null)
+            {
+                totalStopwatch.Stop();
+                var createMs = metrics.CreateStopwatch!.ElapsedMilliseconds;
+                var sortMs = metrics.SortStopwatch!.ElapsedMilliseconds;
+                var rawMs = Math.Max(0, totalStopwatch.ElapsedMilliseconds - createMs - sortMs);
+                var message = $"file-enumerate-complete path=\"{path}\" count={createCount} totalMs={totalStopwatch.ElapsedMilliseconds} rawEnumerateMs={rawMs} fileEntryCreateMs={createMs} metadataReadMs={metrics.MetadataStopwatch!.ElapsedMilliseconds} displayStringMs={metrics.DisplayStringStopwatch!.ElapsedMilliseconds} sortMs={sortMs} sortColumn={sortColumn} extraColumns={extraColumnsEnabled}";
+                if (PerfLog.IsFileEnabled || Debugger.IsAttached) PerfLog.Write(message);
+                if (PerfLog.HasTimingBuffer) PerfLog.WriteTiming(message);
+            }
         }
     }
 
@@ -115,13 +129,13 @@ public sealed class FileSystemEnumerator : IFileEnumerator
 
     private static FileEntry CreateEntry(FileSystemPath item, bool extraColumnsEnabled, EnumerationMetrics metrics)
     {
-        metrics.CreateStopwatch.Start();
+        metrics.CreateStopwatch?.Start();
         try
         {
-            metrics.DisplayStringStopwatch.Start();
+            metrics.DisplayStringStopwatch?.Start();
             var kind = FileEntry.GetTypeText(item.Name, item.IsDirectory);
             var attributesText = extraColumnsEnabled ? FileEntry.GetAttributesText(item.Attributes) : "";
-            metrics.DisplayStringStopwatch.Stop();
+            metrics.DisplayStringStopwatch?.Stop();
 
             return new FileEntry
             {
@@ -139,16 +153,16 @@ public sealed class FileSystemEnumerator : IFileEnumerator
         finally
         {
             metrics.StopNested();
-            metrics.CreateStopwatch.Stop();
+            metrics.CreateStopwatch?.Stop();
         }
     }
 
     private static FileEntry CreateEntry(ref FileSystemEntry entry, bool extraColumnsEnabled, EnumerationMetrics metrics)
     {
-        metrics.CreateStopwatch.Start();
+        metrics.CreateStopwatch?.Start();
         try
         {
-            metrics.MetadataStopwatch.Start();
+            metrics.MetadataStopwatch?.Start();
             var isDirectory = entry.IsDirectory;
             var name = entry.FileName.ToString();
             var fullPath = entry.ToFullPath();
@@ -157,12 +171,12 @@ public sealed class FileSystemEnumerator : IFileEnumerator
             var accessed = extraColumnsEnabled ? entry.LastAccessTimeUtc.LocalDateTime : DateTime.MinValue;
             long? size = isDirectory ? null : entry.Length;
             var attributes = extraColumnsEnabled ? entry.Attributes : FileAttributes.None;
-            metrics.MetadataStopwatch.Stop();
+            metrics.MetadataStopwatch?.Stop();
 
-            metrics.DisplayStringStopwatch.Start();
+            metrics.DisplayStringStopwatch?.Start();
             var kind = FileEntry.GetTypeText(name, isDirectory);
             var attributesText = extraColumnsEnabled ? FileEntry.GetAttributesText(attributes) : "";
-            metrics.DisplayStringStopwatch.Stop();
+            metrics.DisplayStringStopwatch?.Stop();
 
             return new FileEntry
             {
@@ -180,7 +194,7 @@ public sealed class FileSystemEnumerator : IFileEnumerator
         finally
         {
             metrics.StopNested();
-            metrics.CreateStopwatch.Stop();
+            metrics.CreateStopwatch?.Stop();
         }
     }
 
@@ -202,21 +216,10 @@ public sealed class FileSystemEnumerator : IFileEnumerator
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        metrics.SortStopwatch.Start();
+        metrics.SortStopwatch?.Start();
         var comparer = new FileEntryComparer(sortColumn, sortAscending, sortFoldersFirst);
-        entries.Sort((left, right) =>
-        {
-            metrics.EntrySortKeyStopwatch.Start();
-            try
-            {
-                return comparer.Compare(left, right);
-            }
-            finally
-            {
-                metrics.EntrySortKeyStopwatch.Stop();
-            }
-        });
-        metrics.SortStopwatch.Stop();
+        entries.Sort(comparer.Compare);
+        metrics.SortStopwatch?.Stop();
         cancellationToken.ThrowIfCancellationRequested();
         return entries;
     }
@@ -259,7 +262,7 @@ public sealed class FileSystemEnumerator : IFileEnumerator
 
     private static FileSystemPath TransformPathEntry(ref FileSystemEntry entry, bool extraColumnsEnabled, EnumerationMetrics metrics)
     {
-        metrics.MetadataStopwatch.Start();
+        metrics.MetadataStopwatch?.Start();
         try
         {
             var isDirectory = entry.IsDirectory;
@@ -275,18 +278,18 @@ public sealed class FileSystemEnumerator : IFileEnumerator
         }
         finally
         {
-            metrics.MetadataStopwatch.Stop();
+            metrics.MetadataStopwatch?.Stop();
         }
     }
 
     private static IEnumerable<FileSystemPath> SortPaths(IEnumerable<FileSystemPath> paths, string sortColumn, bool sortAscending, EnumerationMetrics metrics, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        metrics.SortStopwatch.Start();
+        metrics.SortStopwatch?.Start();
         try
         {
             var sorted = paths
-                .OrderBy(path => GetPathSortText(path, sortColumn, metrics), StringComparer.CurrentCultureIgnoreCase)
+                .OrderBy(path => GetPathSortText(path, sortColumn), StringComparer.CurrentCultureIgnoreCase)
                 .ThenBy(path => path.Name, StringComparer.CurrentCultureIgnoreCase);
 
             var result = sortAscending
@@ -297,30 +300,17 @@ public sealed class FileSystemEnumerator : IFileEnumerator
         }
         finally
         {
-            metrics.SortStopwatch.Stop();
+            metrics.SortStopwatch?.Stop();
         }
     }
 
-    private static string GetPathSortText(FileSystemPath path, string sortColumn, EnumerationMetrics metrics)
+    private static string GetPathSortText(FileSystemPath path, string sortColumn) => sortColumn switch
     {
-        metrics.PathSortKeyStopwatch.Start();
-        try
-        {
-            return sortColumn switch
-            {
-                "Kind" => path.IsDirectory
-                    ? AppStrings.Get("TypeFolder")
-                    : GetFileTypeText(path.Name),
-                "Extension" => path.IsDirectory ? "" : Path.GetExtension(path.Name).TrimStart('.'),
-                "FullPath" => path.Path,
-                _ => path.Name
-            };
-        }
-        finally
-        {
-            metrics.PathSortKeyStopwatch.Stop();
-        }
-    }
+        "Kind" => path.IsDirectory ? AppStrings.Get("TypeFolder") : GetFileTypeText(path.Name),
+        "Extension" => path.IsDirectory ? "" : Path.GetExtension(path.Name).TrimStart('.'),
+        "FullPath" => path.Path,
+        _ => path.Name
+    };
 
     private static string GetFileTypeText(string name)
     {
@@ -330,31 +320,17 @@ public sealed class FileSystemEnumerator : IFileEnumerator
             : extension.TrimStart('.').ToUpperInvariant();
     }
 
-    private sealed class EnumerationMetrics
+    private sealed class EnumerationMetrics(bool enabled)
     {
-        public Stopwatch CreateStopwatch { get; } = new();
-
-        public Stopwatch MetadataStopwatch { get; } = new();
-
-        public Stopwatch DisplayStringStopwatch { get; } = new();
-
-        public Stopwatch SortStopwatch { get; } = new();
-
-        public Stopwatch PathSortKeyStopwatch { get; } = new();
-
-        public Stopwatch EntrySortKeyStopwatch { get; } = new();
+        public Stopwatch? CreateStopwatch { get; } = enabled ? new() : null;
+        public Stopwatch? MetadataStopwatch { get; } = enabled ? new() : null;
+        public Stopwatch? DisplayStringStopwatch { get; } = enabled ? new() : null;
+        public Stopwatch? SortStopwatch { get; } = enabled ? new() : null;
 
         public void StopNested()
         {
-            if (MetadataStopwatch.IsRunning)
-            {
-                MetadataStopwatch.Stop();
-            }
-
-            if (DisplayStringStopwatch.IsRunning)
-            {
-                DisplayStringStopwatch.Stop();
-            }
+            MetadataStopwatch?.Stop();
+            DisplayStringStopwatch?.Stop();
         }
     }
 

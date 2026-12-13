@@ -10,6 +10,9 @@ public static class PerfLog
     private static readonly string? TimingPath = Environment.GetEnvironmentVariable("FILEKAKARI_TIMING_LOG");
     private static readonly TimingLogBuffer? TimingBuffer = string.IsNullOrWhiteSpace(TimingPath) ? null : new();
 
+    internal static bool IsFileEnabled => !string.IsNullOrWhiteSpace(LogPath);
+    internal static bool HasTimingBuffer => TimingBuffer is not null;
+
     public static bool IsTimingEnabled => TimingBuffer is not null || IsVerboseEnabled;
 
     public static void WriteTiming(string message)

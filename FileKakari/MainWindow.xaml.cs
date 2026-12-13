@@ -797,7 +797,8 @@ public partial class MainWindow : Window
         string path,
         ListViewRestoreState? restoreState = null,
         FolderTab? targetTab = null,
-        FileListRestorePolicy policy = FileListRestorePolicy.ExactRestore)
+        FileListRestorePolicy policy = FileListRestorePolicy.ExactRestore,
+        IReadOnlyList<FileEntry>? refreshItems = null)
     {
         using var previewSuppression = SuppressPreviewForProgrammaticSelection("reload");
         var loadTab = targetTab ?? ActiveTab;
@@ -826,19 +827,22 @@ public partial class MainWindow : Window
             return;
         }
 
-        var availability = await _driveAvailabilityService.CheckAsync(path);
-        if (!availability.IsAvailable)
+        if (refreshItems is null)
         {
-            await ClearNormalFolderLoadFailureAsync(loadTab, path, "load-availability", null);
-            MarkActiveLocationDisconnected(availability, "load");
-            return;
-        }
+            var availability = await _driveAvailabilityService.CheckAsync(path);
+            if (!availability.IsAvailable)
+            {
+                await ClearNormalFolderLoadFailureAsync(loadTab, path, "load-availability", null);
+                MarkActiveLocationDisconnected(availability, "load");
+                return;
+            }
 
-        if (!await _driveAvailabilityService.DirectoryExistsAsync(path))
-        {
-            await ClearNormalFolderLoadFailureAsync(loadTab, path, "load-directory-not-found", null);
-            SetNormalStatusText(_text.Format("PathNotFound", path));
-            return;
+            if (!await _driveAvailabilityService.DirectoryExistsAsync(path))
+            {
+                await ClearNormalFolderLoadFailureAsync(loadTab, path, "load-directory-not-found", null);
+                SetNormalStatusText(_text.Format("PathNotFound", path));
+                return;
+            }
         }
 
         if (!TryBeginLoadForState(loadState, path))
@@ -887,7 +891,7 @@ public partial class MainWindow : Window
         var extraColumnsEnabled = ShouldLoadExtraColumns(sortColumn);
         var enumerateMilliseconds = 0L;
         ClearItemsSort();
-        _performanceLogger.Write($"load-start id={loadId} stateId={loadState.Id} paneId={loadState.PaneId} path=\"{path}\" viewMode={loadState.ViewMode} sort={sortColumn}:{sortAscending} sortEnabled={_devListPerfOptions.SortEnabled} shellIcons={_devListPerfOptions.ShellIconsEnabled} statusAggregation={_devListPerfOptions.StatusAggregationEnabled} extraColumns={extraColumnsEnabled} initialBatch={AdaptiveBatchSizer.MinimumSize} maxBatch={AdaptiveBatchSizer.MaximumSize} targetUiMs={AdaptiveBatchSizer.TargetMilliseconds}");
+        _performanceLogger.Write($"load-start id={loadId} stateId={loadState.Id} paneId={loadState.PaneId} path=\"{path}\" viewMode={loadState.ViewMode} sort={sortColumn}:{sortAscending} sortEnabled={_devListPerfOptions.SortEnabled} reusedSnapshot={refreshItems is not null} shellIcons={_devListPerfOptions.ShellIconsEnabled} statusAggregation={_devListPerfOptions.StatusAggregationEnabled} extraColumns={extraColumnsEnabled} initialBatch={AdaptiveBatchSizer.MinimumSize} maxBatch={AdaptiveBatchSizer.MaximumSize} targetUiMs={AdaptiveBatchSizer.TargetMilliseconds}");
 
         try
         {
@@ -898,7 +902,7 @@ public partial class MainWindow : Window
                 var batch = new List<FileEntry>(batchSize);
                 var enumerateStopwatch = Stopwatch.StartNew();
 
-                foreach (var entry in _fileService.Enumerate(
+                foreach (var entry in refreshItems ?? _fileService.Enumerate(
                     path,
                     sortColumn,
                     sortAscending,

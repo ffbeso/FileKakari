@@ -15,7 +15,8 @@ public partial class MainWindow
             _owner = owner;
         }
 
-        public async Task NavigateToFolderAsync(string path, NavigationKind navigationKind)
+        public async Task NavigateToFolderAsync(string path, NavigationKind navigationKind,
+            IReadOnlyList<FileEntry>? refreshItems = null)
         {
             if (_owner.ActiveNavigation is not { } navigation || _owner.ActiveTab is not { } activeTab)
             {
@@ -56,7 +57,12 @@ public partial class MainWindow
                 return;
             }
 
-            if (!SpecialLocationService.IsSpecialUri(normalizedPath))
+            // A just-enumerated watcher snapshot already proves availability. Keep the
+            // handoff synchronous until LoadFolderAsync takes ownership of the generation.
+            if (refreshItems is not null && (navigationKind != NavigationKind.Refresh
+                || !string.Equals(navigation.CurrentPath, normalizedPath, StringComparison.OrdinalIgnoreCase)))
+                return;
+            if (refreshItems is null && !SpecialLocationService.IsSpecialUri(normalizedPath))
             {
                 var availability = await _owner._driveAvailabilityService.CheckAsync(normalizedPath);
                 var sameAsCurrentPath = string.Equals(normalizedPath, navigation.CurrentPath, StringComparison.OrdinalIgnoreCase);
@@ -138,7 +144,7 @@ public partial class MainWindow
                 _owner.ClearFilterIfNeeded($"path-changed-{navigationKind}", nameof(NavigateToFolderAsync));
             }
             navigation.Commit(normalizedPath, navigationKind);
-            await _owner.LoadFolderAsync(normalizedPath, restoreState, activeTab, policy);
+            await _owner.LoadFolderAsync(normalizedPath, restoreState, activeTab, policy, refreshItems);
             UpdateNavigationButtons();
         }
 

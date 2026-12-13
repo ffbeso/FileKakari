@@ -529,10 +529,13 @@ public partial class MainWindow
                 {
                     WriteDeleteFlowSnapshot(deleteFlowId, "watcher-full-refresh-start", normalPane, pending.ChangedPath);
                 }
+                IReadOnlyList<FileEntry>? refreshItems = null;
                 if (tab.State.GroupMode == GroupMode.Date && deleteFlowId == 0 && _itemsOwnerStateId == tab.State.Id)
                 {
                     var generation = _loadGeneration;
-                    var sort = tab.State.SortColumn;
+                    var sort = _devListPerfOptions.SortEnabled ? tab.State.SortColumn : "__none";
+                    var hidden = _settingsService.Settings.ShowHiddenFiles;
+                    var system = _settingsService.Settings.ShowSystemFiles;
                     var ascending = tab.State.SortAscending;
                     var foldersFirst = _settingsService.Settings.SortFoldersFirst;
                     var extra = ShouldLoadExtraColumns(sort);
@@ -552,20 +555,27 @@ public partial class MainWindow
                         || !CanRefreshFromFolderWatch(tab) || !_pendingNormalRefreshes.TryGetValue(pending.Key, out var current)
                         || !ReferenceEquals(current, pending))
                         return true;
-                    if (snapshot is not null && tab.State.GroupMode == GroupMode.Date && sort == tab.State.SortColumn
+                    if (snapshot is not null && tab.State.GroupMode == GroupMode.Date
+                        && sort == (_devListPerfOptions.SortEnabled ? tab.State.SortColumn : "__none")
                         && ascending == tab.State.SortAscending && extra == ShouldLoadExtraColumns(sort)
-                        && foldersFirst == _settingsService.Settings.SortFoldersFirst
-                        && DateGroupRefresh.TryApply(ItemsList, tab.State.LastLoadedAt, snapshot))
+                        && hidden == _settingsService.Settings.ShowHiddenFiles && system == _settingsService.Settings.ShowSystemFiles
+                        && foldersFirst == _settingsService.Settings.SortFoldersFirst)
                     {
-                        tab.StoreItems(pending.Path, _items.ToArray());
-                        tab.ClearPendingExternalChange();
-                        _pendingNormalRefreshes.Remove(pending.Key);
-                        RefreshCurrentFolderSummary();
-                        UpdateSelectedItemStatus();
-                        return true;
+                        if (DateGroupRefresh.TryApply(ItemsList, tab.State.LastLoadedAt, snapshot))
+                        {
+                            tab.StoreItems(pending.Path, _items.ToArray());
+                            tab.ClearPendingExternalChange();
+                            _pendingNormalRefreshes.Remove(pending.Key);
+                            RefreshCurrentFolderSummary();
+                            UpdateSelectedItemStatus();
+                            return true;
+                        }
+
+                        // Rebuild through the usual batch/selection/scroll path using this exact enumeration.
+                        refreshItems = snapshot;
                     }
                 }
-                await NavigateToFolderAsync(pending.Path, NavigationKind.Refresh);
+                await _navigationController.NavigateToFolderAsync(pending.Path, NavigationKind.Refresh, refreshItems);
                 if (GetNormalFolderPane() is { } refreshedNormalPane)
                 {
                     WriteDeleteFlowSnapshot(deleteFlowId, "watcher-load-and-restore-complete", refreshedNormalPane, pending.ChangedPath);

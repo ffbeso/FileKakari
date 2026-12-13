@@ -350,4 +350,5 @@ Word / Excel / PowerPointで一度開き、「編集を有効にする」また�
   <data name="UndoTargetChanged" xml:space="preserve"><value>対象が変わったか、状態を確認できないため中止しました。{0}</value></data>
   <data name="UndoConfirmDeletion" xml:space="preserve"><value>対象に変更の可能性があるか、フォルダに中身があります。元に戻すと、以下の項目とその中身を削除します。続けますか？&#10;&#10;{0}</value></data>
   <data name="UndoMoveIncomplete" xml:space="preserve"><value>フォルダの復元を確認できませんでした。移動元と移動先を確認してください。{0} → {1}（コード {2}）</value></data>
+  <data name="WatchRecoveryFailed" xml:space="preserve"><value>自動更新が停止しました。F5で再試行してください。{0}</value></data>
 </root>

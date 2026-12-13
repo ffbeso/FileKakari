@@ -8,7 +8,11 @@ public sealed class FolderWatchService : IDisposable
     private static readonly TimeSpan RefreshDebounce = TimeSpan.FromMilliseconds(200);
     private readonly object _gate = new();
     private readonly Dictionary<string, WatcherState> _watchers = new(StringComparer.OrdinalIgnoreCase);
+    // A ticket represents one uninterrupted request to watch a particular folder.
+    private readonly Dictionary<string, object> _recoveries = new(StringComparer.OrdinalIgnoreCase);
     private bool _disposed;
+
+    internal event Action<string>? RecoveryFailed;
 
     public event Action<string>? Changed;
 
@@ -50,14 +54,21 @@ public sealed class FolderWatchService : IDisposable
                 StopLocked(path);
             }
 
+            foreach (var path in _recoveries.Keys.Where(path => !requestedPaths.Contains(path)).ToArray())
+                _recoveries.Remove(path);
+
             foreach (var path in requestedPaths)
             {
-                if (_watchers.ContainsKey(path))
+                if (_watchers.ContainsKey(path) || _recoveries.ContainsKey(path))
                 {
                     continue;
                 }
 
-                StartLocked(path);
+                if (StartLocked(path) is { } error)
+                {
+                    ScheduleRecoveryLocked(path);
+                    WatchError?.Invoke(path, error);
+                }
             }
         }
     }
@@ -66,6 +77,7 @@ public sealed class FolderWatchService : IDisposable
     {
         lock (_gate)
         {
+            _recoveries.Clear();
             foreach (var path in _watchers.Keys.ToList())
             {
                 StopLocked(path);
@@ -114,7 +126,7 @@ public sealed class FolderWatchService : IDisposable
         }
     }
 
-    private void StartLocked(string path)
+    private Exception? StartLocked(string path)
     {
         try
         {
@@ -135,11 +147,12 @@ public sealed class FolderWatchService : IDisposable
             watcher.Renamed += OnRenamed;
             watcher.Error += OnError;
             watcher.EnableRaisingEvents = true;
+            return null;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or System.ComponentModel.Win32Exception)
         {
             StopLocked(path);
-            WatchError?.Invoke(path, ex);
+            return ex;
         }
     }
 
@@ -177,6 +190,7 @@ public sealed class FolderWatchService : IDisposable
             {
                 failedPath = state.Path;
                 StopLocked(state.Path);
+                ScheduleRecoveryLocked(state.Path);
             }
         }
 
@@ -184,6 +198,42 @@ public sealed class FolderWatchService : IDisposable
         {
             WatchError?.Invoke(failedPath, e.GetException());
         }
+    }
+
+    private void ScheduleRecoveryLocked(string path)
+    {
+        var ticket = new object();
+        _recoveries[path] = ticket;
+        _ = RecoverAsync(path, ticket);
+    }
+
+    private async Task RecoverAsync(string path, object ticket)
+    {
+        foreach (var delay in new[] { 250, 1000, 3000 })
+        {
+            await Task.Delay(delay).ConfigureAwait(false);
+            Exception? error;
+            lock (_gate)
+            {
+                if (_disposed || !_recoveries.TryGetValue(path, out var current) || current != ticket) return;
+                error = StartLocked(path);
+                if (error is null) _recoveries.Remove(path);
+            }
+            if (error is null)
+            {
+                // A full refresh after registration covers notifications lost during the outage.
+                ChangeObserved?.Invoke(path);
+                Changed?.Invoke(path);
+                return;
+            }
+            PerfLog.Write($"folder-watch-retry path={path} error={error.Message}");
+        }
+        lock (_gate)
+        {
+            if (!_recoveries.TryGetValue(path, out var current) || current != ticket) return;
+            _recoveries.Remove(path);
+        }
+        RecoveryFailed?.Invoke(path);
     }
 
     private void QueueChanged(object sender, string changedPath)
@@ -237,7 +287,7 @@ public sealed class FolderWatchService : IDisposable
         List<string> metadataChangedPaths;
         lock (_gate)
         {
-            if (stateObject is not WatcherState state || !_watchers.ContainsKey(state.Path))
+            if (stateObject is not WatcherState state || !_watchers.TryGetValue(state.Path, out var active) || active != state)
             {
                 return;
             }

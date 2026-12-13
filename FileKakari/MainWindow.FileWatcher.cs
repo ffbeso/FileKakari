@@ -34,7 +34,15 @@ public partial class MainWindow
     private void FolderWatchService_Changed(string changedPath)
     {
         _ = Dispatcher.InvokeAsync(
-            async () => await RequestFolderWatchRefreshAsync(changedPath),
+            async () =>
+            {
+                if (_isClosingForSave) return;
+                await RequestFolderWatchRefreshAsync(changedPath);
+                // A recovered watcher sends its root, not a child file. A busy pane may have deferred it.
+                if (!_isClosingForSave && HasDelayedFolderWatchRefreshPending() &&
+                    _folderWatchService.CurrentPaths.Contains(changedPath, StringComparer.OrdinalIgnoreCase))
+                    ScheduleDelayedFolderWatchRefresh(TimeSpan.FromMilliseconds(200), "watch-recovered");
+            },
             DispatcherPriority.Background);
     }
 
@@ -57,6 +65,25 @@ public partial class MainWindow
                 }
             },
             DispatcherPriority.Background);
+    }
+
+    private void FolderWatchService_RecoveryFailed(string path)
+    {
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            if (_isClosingForSave || _folderWatchService.CurrentPaths.Contains(path, StringComparer.OrdinalIgnoreCase))
+                return;
+            _folderWatchTabTracker.MarkTabsPendingExternalChange(path);
+            var message = _text.Format("WatchRecoveryFailed", path);
+            if (WorkspaceSplitGrid.Visibility == Visibility.Visible)
+            {
+                foreach (var pane in GetDisplayedWorkspacePanes().Where(p => string.Equals(p.CurrentPath, path, StringComparison.OrdinalIgnoreCase)))
+                    pane.FileList.StatusText = message;
+            }
+            else if (ActiveNavigation is { } active &&
+                string.Equals(active.CurrentPath, path, StringComparison.OrdinalIgnoreCase))
+                SetNormalStatusText(message);
+        }, DispatcherPriority.Background);
     }
 
     private async Task RequestFolderWatchRefreshAsync(string changedPath)

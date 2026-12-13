@@ -511,6 +511,7 @@ public partial class MainWindow : Window
         _folderWatchService.FileMetadataChanged += FolderWatchService_FileMetadataChanged;
         _folderWatchService.Changed += FolderWatchService_Changed;
         _folderWatchService.WatchError += FolderWatchService_WatchError;
+        _folderWatchService.RecoveryFailed += FolderWatchService_RecoveryFailed;
         _deviceChangeService.DrivesChanged += DeviceChangeService_DrivesChanged;
 
         AddHandler(Keyboard.PreviewKeyDownEvent, new KeyEventHandler(Window_PreviewKeyDown), true);

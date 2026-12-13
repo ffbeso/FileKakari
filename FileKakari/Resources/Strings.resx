@@ -350,4 +350,5 @@ Open it once in Word, Excel, or PowerPoint and enable editing, or unblock the fi
   <data name="UndoTargetChanged" xml:space="preserve"><value>The target changed or cannot be verified. Undo stopped. {0}</value></data>
   <data name="UndoConfirmDeletion" xml:space="preserve"><value>This item may have changed or the folder contains files. Undo will delete this item and all its contents. Continue?&#10;&#10;{0}</value></data>
   <data name="UndoMoveIncomplete" xml:space="preserve"><value>Could not verify the restored folder. Check both locations. {0} → {1} (code {2})</value></data>
+  <data name="WatchRecoveryFailed" xml:space="preserve"><value>Automatic updates stopped for {0}. Press F5 to retry.</value></data>
 </root>

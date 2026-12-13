@@ -1746,6 +1746,38 @@ try
         return Task.CompletedTask;
     });
 
+    await CheckAsync("watch-recovery-refreshes-and-honors-unsubscribe", async () =>
+    {
+        using var service = new FolderWatchService();
+        var folder = Directory.CreateDirectory(Path.Combine(fixtures, "recover-watch")).FullName;
+        var refreshed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var file = Path.Combine(folder, "new.txt");
+        service.Changed += path =>
+        {
+            if (path == folder) refreshed.TrySetResult();
+            if (path == file) received.TrySetResult();
+        };
+        service.Start(folder);
+        void SimulateOverflow()
+        {
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            var watchers = (System.Collections.IDictionary)typeof(FolderWatchService).GetField("_watchers", flags)!.GetValue(service)!;
+            var state = watchers[folder]!;
+            var watcher = state.GetType().GetProperty("Watcher")!.GetValue(state);
+            typeof(FolderWatchService).GetMethod("OnError", flags)!.Invoke(service,
+                [watcher, new ErrorEventArgs(new InternalBufferOverflowException())]);
+        }
+        SimulateOverflow();
+        await refreshed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        File.WriteAllText(file, "notification");
+        await received.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        SimulateOverflow();
+        service.SetWatchedFolders([]);
+        await Task.Delay(500);
+        Require(service.CurrentPaths.Count == 0, "Removed folder was watched again.");
+    });
+
     await CheckAsync("undo-retry-after-partial-move", async () =>
     {
         var folder = Path.Combine(fixtures, "undo");

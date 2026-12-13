@@ -154,7 +154,6 @@ public partial class MainWindow
             return false;
         }
 
-        CancelPendingFilterApply();
         LogFilterClear(GetNormalFolderPane(), state, currentFilter, caller ?? "unknown", reason);
         if (state is not null)
         {
@@ -174,6 +173,7 @@ public partial class MainWindow
         {
             _isSyncingPaneFilter = false;
         }
+        _normalFilterDelay.Cancel();
         ApplyNormalFilterNow("", reason);
         return true;
     }
@@ -186,7 +186,7 @@ public partial class MainWindow
             return false;
         }
 
-        CancelPendingFilterApply();
+        pane.FilterDelay.Cancel();
         var oldFilter = state.FilterText;
         LogFilterTextChanged(pane, state, oldFilter, "", caller ?? "unknown", reason);
         state.FilterText = "";
@@ -242,9 +242,7 @@ public partial class MainWindow
 
     private void RestoreFilterFromState(WorkspaceTabState targetState, [CallerMemberName] string? caller = null)
     {
-        _filterCancellation?.Cancel();
-        _filterCancellation?.Dispose();
-        _filterCancellation = null;
+        _normalFilterDelay.Cancel();
 
         _isRestoringTabState = true;
         try
@@ -278,96 +276,49 @@ public partial class MainWindow
 
     private void ScheduleNormalFilterApply(WorkspaceTabState state, string filter)
     {
-        var generation = BeginFilterApplySchedule(GetNormalFolderPane(), state, filter);
-        var token = _filterCancellation!.Token;
-        _ = ApplyNormalFilterAfterDelayAsync(state.Id, filter, generation, token);
+        LogFilterSchedule(GetNormalFolderPane(), state, filter);
+        _ = _normalFilterDelay.ScheduleAsync(FilterDebounceDelayMs, () =>
+        {
+            if (!_isClosingForSave && WorkspaceSplitGrid.Visibility != Visibility.Visible
+                && ReferenceEquals(ActiveTabState, state) && FilterBox.Text == filter && state.FilterText == filter)
+                ApplyNormalFilterNow(filter, "debounce");
+        });
     }
 
     private void ScheduleWorkspacePaneFilterApply(FolderPane pane, WorkspaceTabState state, string filter)
     {
-        var generation = BeginFilterApplySchedule(pane, state, filter);
-        var token = _filterCancellation!.Token;
-        _ = ApplyWorkspacePaneFilterAfterDelayAsync(pane, state.Id, filter, generation, token);
+        LogFilterSchedule(pane, state, filter);
+        var path = state.CurrentPath;
+        _ = pane.FilterDelay.ScheduleAsync(FilterDebounceDelayMs, () =>
+        {
+            if (_isClosingForSave || !ReferenceEquals(pane.ActiveTabState, state)
+                || !string.Equals(state.CurrentPath, path, StringComparison.OrdinalIgnoreCase)
+                || state.FilterText != filter) return;
+            if (IsWorkspaceDisplayPane(pane) || pane.FileList.IsLoadedFor(state.Id, path))
+                ApplyWorkspacePaneFilterNow(pane, state, filter, "debounce");
+        });
     }
 
-    private int BeginFilterApplySchedule(FolderPane? pane, WorkspaceTabState state, string filter)
+    private void LogFilterSchedule(FolderPane? pane, WorkspaceTabState state, string filter)
     {
-        CancelPendingFilterApply();
-        var generation = ++_filterApplyGeneration;
-        _filterCancellation = new CancellationTokenSource();
         _performanceLogger.Write(
             $"filter-schedule paneId=\"{pane?.Id ?? "normal"}\" tabStateId=\"{state.Id}\" " +
             $"filterText=\"{EscapeLogValue(filter)}\" delayMs={FilterDebounceDelayMs}");
-        return generation;
-    }
-
-    private async Task ApplyNormalFilterAfterDelayAsync(
-        string stateId,
-        string filter,
-        int generation,
-        CancellationToken token)
-    {
-        try
-        {
-            await Task.Delay(FilterDebounceDelayMs, token);
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-
-        if (token.IsCancellationRequested
-            || generation != _filterApplyGeneration
-            || WorkspaceSplitGrid.Visibility == Visibility.Visible
-            || ActiveTabState?.Id != stateId
-            || !string.Equals(FilterBox.Text, filter, StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        ApplyNormalFilterNow(filter, "debounce");
-    }
-
-    private async Task ApplyWorkspacePaneFilterAfterDelayAsync(
-        FolderPane pane,
-        string stateId,
-        string filter,
-        int generation,
-        CancellationToken token)
-    {
-        try
-        {
-            await Task.Delay(FilterDebounceDelayMs, token);
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-
-        if (token.IsCancellationRequested
-            || generation != _filterApplyGeneration
-            || !ReferenceEquals(GetActiveFolderPane(), pane)
-            || pane.ActiveTabState?.Id != stateId
-            || !string.Equals(pane.ActiveTabState.FilterText, filter, StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        ApplyWorkspacePaneFilterNow(pane, pane.ActiveTabState, filter, "debounce");
     }
 
     private void ApplyActiveFilterImmediately(string reason)
     {
-        CancelPendingFilterApply();
         var pane = GetActiveFolderPane();
         if (pane is not null
             && IsWorkspaceDisplayPane(pane)
             && pane.ActiveTabState is { } state)
         {
+            pane.FilterDelay.Cancel();
             ApplyWorkspacePaneFilterNow(pane, state, state.FilterText, reason);
             return;
         }
 
+        _normalFilterDelay.Cancel();
         ApplyNormalFilterNow(ActiveTabState?.FilterText ?? FilterBox.Text, reason);
     }
 
@@ -464,14 +415,6 @@ public partial class MainWindow
                 || ReferenceEquals(focused, NormalPaneFilterBox)
                 || FindVisualParent<TextBox>(focused) is { } textBox
                     && Equals(textBox.Tag, "PaneFilterBox"));
-    }
-
-    private void CancelPendingFilterApply()
-    {
-        _filterCancellation?.Cancel();
-        _filterCancellation?.Dispose();
-        _filterCancellation = null;
-        _filterApplyGeneration++;
     }
 
     private void LogFilterApply(

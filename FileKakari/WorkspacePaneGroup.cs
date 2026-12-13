@@ -533,6 +533,7 @@ public class FolderPane : INotifyPropertyChanged
     public ObservableCollection<FolderTab> Tabs { get; }
 
     public FileListState FileList { get; } = new();
+    internal PaneFilterDelay FilterDelay { get; } = new();
 
     public ObservableCollection<PathBreadcrumbSegment> BreadcrumbSegments { get; } = [];
 

@@ -114,8 +114,7 @@ public partial class MainWindow : Window
     private int _requestBringIntoViewCount;
     private int _findScrollViewerCount;
 #endif
-    private CancellationTokenSource? _filterCancellation;
-    private int _filterApplyGeneration;
+    private readonly PaneFilterDelay _normalFilterDelay = new();
     private bool _isAltNavigationModifierDown;
     private bool _isRestoringTabState;
     private bool _isSwitchingTabs;

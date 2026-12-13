@@ -1778,6 +1778,22 @@ try
         Require(service.CurrentPaths.Count == 0, "Removed folder was watched again.");
     });
 
+    await CheckAsync("filter-delay-isolated-per-pane", async () =>
+    {
+        var left = new PaneFilterDelay();
+        var right = new PaneFilterDelay();
+        string? a = null, b = null;
+        var stale = left.ScheduleAsync(1000, () => a = "stale");
+        var latest = left.ScheduleAsync(40, () => a = "pdf");
+        var other = right.ScheduleAsync(20, () => b = "xlsx");
+        await Task.WhenAll(stale, latest, other);
+        Require(a == "pdf" && b == "xlsx", "Filtering another pane canceled the first pane.");
+        var cleared = right.ScheduleAsync(1000, () => b = "stale");
+        right.Cancel();
+        await cleared;
+        Require(b == "xlsx", "Canceled filter was applied.");
+    });
+
     await CheckAsync("undo-retry-after-partial-move", async () =>
     {
         var folder = Path.Combine(fixtures, "undo");

@@ -1761,6 +1761,30 @@ try
             && list.IsLoadedFor(state.Id, folder), "Descending sort replaced the loaded folder.");
     }));
 
+    await CheckAsync("transfer-preparation-reserves-copies-and-detects-overwrites", async () =>
+    {
+        var first = Directory.CreateDirectory(Path.Combine(fixtures, "transfer-a")).FullName;
+        var second = Directory.CreateDirectory(Path.Combine(fixtures, "transfer-b")).FullName;
+        var dest = Directory.CreateDirectory(Path.Combine(fixtures, "transfer-to")).FullName;
+        var paths = new[] { Path.Combine(first, "same.txt"), Path.Combine(second, "same.txt") };
+        var original = Path.Combine(dest, "same.txt");
+        foreach (var file in paths.Append(original)) File.WriteAllText(file, "keep");
+        var items = FileOperationService.ReadTransferItems(paths)!;
+        var copy = await FileOperationService.PrepareTransferAsync(items, dest, copy: true);
+        Require(copy.Targets.Distinct(StringComparer.OrdinalIgnoreCase).Count() == 2
+            && !copy.Targets.Contains(original) && copy.Existing.Count == 0, "Copy targets collide.");
+        var move = await FileOperationService.PrepareTransferAsync(items, dest, copy: false);
+        Require(move.Existing.Contains(original) && File.ReadAllText(original) == "keep", "Lost overwrite evidence.");
+        File.Delete(paths[1]);
+        Require(FileOperationService.ReadTransferItems(paths) is null, "Missing source silently dropped.");
+        try
+        {
+            await FileOperationService.PrepareTransferAsync(items, dest, copy: false);
+            throw new InvalidOperationException("Missing source accepted.");
+        }
+        catch (FileNotFoundException) { }
+    });
+
     await CheckAsync("transfer-undo-requires-complete-unambiguous-batch", () =>
     {
         var undo = new UndoService(new FileOperationService());

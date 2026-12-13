@@ -448,32 +448,28 @@ public sealed class FileEntry : INotifyPropertyChanged
         IsRenaming = false;
     }
 
-    public void UpdateFromPath(string path)
-    {
-        if (IsDirectory)
-        {
-            var directory = new DirectoryInfo(path);
-            Name = directory.Name;
-            FullPath = directory.FullName;
-            Kind = AppStrings.Get("TypeFolder");
-            ModifiedAt = directory.LastWriteTime;
-            CreatedAt = directory.CreationTime;
-            AccessedAt = directory.LastAccessTime;
-            Size = null;
-            AttributesText = FormatAttributes(directory.Attributes);
-            RenameText = Name;
-            return;
-        }
+    public void UpdateFromPath(string path) => ApplyRenamedEntry(ReadRenamedEntry(path, IsDirectory));
 
-        var file = new FileInfo(path);
-        Name = file.Name;
-        FullPath = file.FullName;
-        Kind = string.IsNullOrWhiteSpace(file.Extension) ? AppStrings.Get("TypeFile") : file.Extension.TrimStart('.').ToUpperInvariant();
-        ModifiedAt = file.LastWriteTime;
-        CreatedAt = file.CreationTime;
-        AccessedAt = file.LastAccessTime;
-        Size = file.Length;
-        AttributesText = FormatAttributes(file.Attributes);
+    internal async Task UpdateAfterRenameAsync(string path)
+    {
+        var directory = IsDirectory;
+        var updated = await Task.Run(() => ReadRenamedEntry(path, directory));
+        ApplyRenamedEntry(updated);
+    }
+
+    private static FileEntry ReadRenamedEntry(string path, bool directory) =>
+        directory ? FromDirectory(new DirectoryInfo(path)) : FromFile(new FileInfo(path));
+
+    private void ApplyRenamedEntry(FileEntry updated)
+    {
+        Name = updated.Name;
+        FullPath = updated.FullPath;
+        Kind = updated.Kind;
+        ModifiedAt = updated.ModifiedAt;
+        CreatedAt = updated.CreatedAt;
+        AccessedAt = updated.AccessedAt;
+        Size = updated.Size;
+        AttributesText = updated.AttributesText;
         RenameText = Name;
     }
 

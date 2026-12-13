@@ -166,7 +166,9 @@ public partial class MainWindow
         {
             var newName = entry.RenameText.Trim();
             var pane = _activeRenamePane ?? FindPaneContainingEntry(entry) ?? GetActiveFolderPane();
-            var validationError = ValidateRename(entry, newName);
+            var validationError = await ValidateRenameAsync(entry, newName);
+            if (!entry.IsRenaming || entry.RenameText.Trim() != newName || !ReferenceEquals(entry, _activeRenameEntry))
+                return false;
             if (validationError is not null)
             {
                 if (validationError.Length == 0)
@@ -226,10 +228,10 @@ public partial class MainWindow
                 await _fileOperationService.RenameAsync(entry.FullPath, targetPath, entry.IsDirectory);
                 renamed = true;
 
-                entry.UpdateFromPath(targetPath);
+                _undoService.RecordRename(originalPath, targetPath, entry.IsDirectory);
                 entry.IsRenaming = false;
                 ClearActiveRenameEntry(entry);
-                _undoService.RecordRename(originalPath, targetPath, entry.IsDirectory);
+                await entry.UpdateAfterRenameAsync(targetPath);
 
                 if (isWorkspace)
                 {
@@ -281,7 +283,7 @@ public partial class MainWindow
         }
     }
 
-    private string? ValidateRename(FileEntry entry, string newName)
+    private async Task<string?> ValidateRenameAsync(FileEntry entry, string newName)
     {
         if (string.IsNullOrWhiteSpace(newName))
         {
@@ -302,7 +304,7 @@ public partial class MainWindow
         var fullSourcePath = Path.GetFullPath(entry.FullPath);
         var fullTargetPath = Path.GetFullPath(targetPath);
         if (!string.Equals(fullSourcePath, fullTargetPath, StringComparison.OrdinalIgnoreCase)
-            && (Directory.Exists(fullTargetPath) || File.Exists(fullTargetPath)))
+            && await Task.Run(() => Path.Exists(fullTargetPath)))
         {
             return _text.Get("RenameFailedExists");
         }
@@ -650,8 +652,16 @@ public partial class MainWindow
         return await EnsurePathReadyForOperationAsync(context.CurrentPath, operationName);
     }
 
-    private async Task SetPendingFileOperationAsync(PendingFileOperationKind operationKind, FolderPane? targetPane = null)
+    private Task _clipboardPreparation = Task.CompletedTask;
+    private long _clipboardRequest;
+
+    private Task SetPendingFileOperationAsync(PendingFileOperationKind operationKind, FolderPane? targetPane = null) =>
+        _clipboardPreparation = PrepareClipboardAsync(operationKind, targetPane);
+
+    private async Task PrepareClipboardAsync(PendingFileOperationKind operationKind, FolderPane? targetPane)
     {
+        var request = ++_clipboardRequest;
+        var clipboardSequence = GetClipboardSequenceNumber();
         var operationName = operationKind == PendingFileOperationKind.Copy ? "copy" : "move";
         if (GetActiveFileOperationContext(targetPane) is not { } context)
         {
@@ -678,18 +688,19 @@ public partial class MainWindow
             return;
         }
 
-        foreach (var entry in selectedEntries)
-        {
-            if (!File.Exists(entry.FullPath) && !Directory.Exists(entry.FullPath))
-            {
-                SetFileOperationStatus(context, _text.Format("OperationFailedSourceMissing", GetOperationName(operationKind)));
-                return;
-            }
-        }
-
+        if (request != _clipboardRequest) return;
+        _pendingFileOperation = null;
         var operationItems = selectedEntries
-            .Select(entry => new PendingFileOperationItem(entry.FullPath, entry.Name, entry.IsDirectory))
+            .Select(entry => new FileTransferItem(entry.FullPath, entry.Name, entry.IsDirectory))
             .ToList();
+        var valid = await Task.Run(() => operationItems.All(item =>
+            item.IsDirectory ? Directory.Exists(item.SourcePath) : File.Exists(item.SourcePath)));
+        if (request != _clipboardRequest || clipboardSequence != GetClipboardSequenceNumber()) return;
+        if (!valid)
+        {
+            SetFileOperationStatus(context, _text.Format("OperationFailedSourceMissing", GetOperationName(operationKind)));
+            return;
+        }
         _pendingFileOperation = new PendingFileOperation(operationItems, operationKind);
         _internalClipboardSequence = GetClipboardSequenceNumber();
         SetFileOperationStatus(context, operationKind == PendingFileOperationKind.Copy
@@ -724,40 +735,31 @@ public partial class MainWindow
         PendingFileOperationKind operationKind;
         ShellVirtualClipboardExtraction? virtualExtraction = null;
 
-        if (IsInternalClipboardValid())
+        // A fast Ctrl+V must never paste an older selection while Ctrl+C is checking a slow share.
+        var preparation = _clipboardPreparation;
+        await preparation;
+        if (!ReferenceEquals(preparation, _clipboardPreparation) || _isFileOperationInProgress) return;
+        var pending = IsInternalClipboardValid() ? _pendingFileOperation : null;
+        if (pending is not null)
         {
-            var operation = _pendingFileOperation!;
-            foreach (var item in operation.Items)
-            {
-                if (!File.Exists(item.SourcePath) && !Directory.Exists(item.SourcePath))
-                {
-                    SetFileOperationStatus(context, _text.Get("PasteFailedSourceMissing"));
-                    _pendingFileOperation = null;
-                    return;
-                }
-            }
-            operationItems = operation.Items
-                .Select(item => new FileTransferItem(item.SourcePath, item.Name, item.IsDirectory))
-                .ToList();
-            operationKind = operation.Kind;
+            operationItems = pending.Items;
+            operationKind = pending.Kind;
         }
         else
         {
-            var externalItems = TryGetExternalClipboardItems();
-            if (externalItems is not null)
+            // Read the clipboard on its STA. Only plain paths go to the worker.
+            var paths = TryGetExternalClipboardPaths();
+            if (paths is not null)
             {
-                foreach (var item in externalItems)
-                {
-                    if (!File.Exists(item.SourcePath) && !Directory.Exists(item.SourcePath))
-                    {
-                        SetFileOperationStatus(context, _text.Get("PasteFailedSourceMissing"));
-                        return;
-                    }
-                }
-
-                PerfLog.WriteVerbose($"clipboard-paste sourceType=file-drop clipboardFormats=\"{ShellVirtualFileClipboard.GetAvailableFormatsForLog()}\" itemCount={externalItems.Count} pasteTarget=\"{Path.GetFileName(context.CurrentPath)}\"");
-                operationItems = externalItems;
                 operationKind = GetExternalPreferredDropEffect();
+                var externalItems = await Task.Run(() => FileOperationService.ReadTransferItems(paths));
+                if (externalItems is null)
+                {
+                    SetFileOperationStatus(context, _text.Get("PasteFailedSourceMissing"));
+                    return;
+                }
+                PerfLog.WriteVerbose($"clipboard-paste sourceType=file-drop itemCount={externalItems.Count}");
+                operationItems = externalItems;
             }
             else if (ShellVirtualFileClipboard.ContainsVirtualFiles())
             {
@@ -792,7 +794,7 @@ public partial class MainWindow
                 refreshPane: context.Pane);
 
             var completed = completedPaths.Count > 0;
-            if (completed && operationKind == PendingFileOperationKind.Move && _pendingFileOperation is not null)
+            if (completed && operationKind == PendingFileOperationKind.Move && ReferenceEquals(_pendingFileOperation, pending))
             {
                 _pendingFileOperation = null;
             }
@@ -831,7 +833,8 @@ public partial class MainWindow
                 ? _text.Get("NewFolderName")
                 : _text.Get("NewTextDocumentName");
             var extension = isDirectory ? "" : ".txt";
-            var targetPath = _fileOperationService.GetAvailableNewItemPath(context.CurrentPath, baseName, extension, isDirectory);
+            var targetPath = await Task.Run(() =>
+                _fileOperationService.GetAvailableNewItemPath(context.CurrentPath, baseName, extension, isDirectory));
 
             if (isDirectory)
             {
@@ -1161,7 +1164,7 @@ public partial class MainWindow
         }
     }
 
-    private string FormatOperationTargetSummary(IReadOnlyCollection<PendingFileOperationItem> items)
+    private string FormatOperationTargetSummary(IReadOnlyCollection<FileTransferItem> items)
     {
         return items.Count == 1
             ? items.First().Name
@@ -1181,9 +1184,7 @@ public partial class MainWindow
         string CurrentPath,
         IReadOnlyList<FileEntry> SelectedEntries);
 
-    private sealed record PendingFileOperation(IReadOnlyList<PendingFileOperationItem> Items, PendingFileOperationKind Kind);
-
-    private sealed record PendingFileOperationItem(string SourcePath, string Name, bool IsDirectory);
+    private sealed record PendingFileOperation(IReadOnlyList<FileTransferItem> Items, PendingFileOperationKind Kind);
 
     private enum PendingFileOperationKind
     {
@@ -1198,7 +1199,7 @@ public partial class MainWindow
             : _text.Get("OperationMove");
     }
 
-    private static IReadOnlyList<FileTransferItem>? TryGetExternalClipboardItems()
+    private static string[]? TryGetExternalClipboardPaths()
     {
         try
         {
@@ -1213,32 +1214,7 @@ public partial class MainWindow
                 return null;
             }
 
-            var items = new List<FileTransferItem>(paths.Count);
-            foreach (var path in paths)
-            {
-                if (string.IsNullOrWhiteSpace(path))
-                {
-                    continue;
-                }
-
-                var isDirectory = Directory.Exists(path);
-                var isFile = File.Exists(path);
-                if (!isDirectory && !isFile)
-                {
-                    continue;
-                }
-
-                var trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                var name = Path.GetFileName(trimmed);
-                if (string.IsNullOrWhiteSpace(name))
-                {
-                    name = path;
-                }
-
-                items.Add(new FileTransferItem(path, name, isDirectory));
-            }
-
-            return items.Count > 0 ? items : null;
+            return paths.Cast<string>().ToArray();
         }
         catch
         {

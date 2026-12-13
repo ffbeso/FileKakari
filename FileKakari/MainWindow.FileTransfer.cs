@@ -76,32 +76,8 @@ public partial class MainWindow
                 return new List<string>();
             }
 
-            var targetExistBefore = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-            var resolvedTargetPaths = new List<string>();
-
-            if (operationKind == PendingFileOperationKind.Copy)
-            {
-                if (!isSelfCopy)
-                {
-                    var reservedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var item in items)
-                    {
-                        var targetPath = FileSystemOperations.GetAvailableCopyPath(item.SourcePath, targetDirectory, item.IsDirectory, reservedPaths);
-                        reservedPaths.Add(targetPath);
-                        resolvedTargetPaths.Add(targetPath);
-                        targetExistBefore[targetPath] = File.Exists(targetPath) || Directory.Exists(targetPath);
-                    }
-                }
-            }
-            else // Move
-            {
-                foreach (var item in items)
-                {
-                    var expectedTarget = Path.Combine(targetDirectory, item.Name);
-                    targetExistBefore[expectedTarget] = File.Exists(expectedTarget) || Directory.Exists(expectedTarget);
-                    resolvedTargetPaths.Add(expectedTarget);
-                }
-            }
+            var (resolvedTargetPaths, existingTargets) = await FileOperationService.PrepareTransferAsync(
+                items, targetDirectory, operationKind == PendingFileOperationKind.Copy && !isSelfCopy);
 
             // Shell may have changed some files even when it reports cancellation or failure.
             _undoService.Clear();
@@ -180,7 +156,7 @@ public partial class MainWindow
                     {
                         var item = items[i];
                         var target = executedTargets[i];
-                        if (!isSelfCopy && targetExistBefore.GetValueOrDefault(target)) break;
+                        if (!isSelfCopy && existingTargets.Contains(target)) break;
                         var undoItem = new UndoFileOperationItem(item.SourcePath, target, item.IsDirectory);
                         if (operationKind == PendingFileOperationKind.Copy)
                         {
@@ -365,8 +341,9 @@ public partial class MainWindow
                 paneItems.Remove(entry);
             }
 
+            var remainingPaths = paneItems.Select(entry => entry.FullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var remainingSelectedPaths = state.SelectedPaths
-                .Where(path => paneItems.Any(entry => string.Equals(entry.FullPath, path, StringComparison.OrdinalIgnoreCase)))
+                .Where(remainingPaths.Contains)
                 .ToList();
             state.SelectedPaths = remainingSelectedPaths;
             if (IsWorkspaceDisplayPane(pane))

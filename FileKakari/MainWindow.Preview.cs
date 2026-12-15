@@ -12,10 +12,11 @@ namespace FileKakari;
 public partial class MainWindow
 {
     private static readonly TimeSpan PreviewLoadDelay = TimeSpan.FromMilliseconds(200);
+    private static readonly BuiltInTextPreviewProvider SharedTextPreviewProvider = new();
     private readonly FilePreviewController _filePreviewController = new(new IFilePreviewProvider[]
     {
-        new BuiltInTextPreviewProvider(),
-        new BuiltInImagePreviewProvider(),
+        SharedTextPreviewProvider,
+        BuiltInImagePreviewProvider.Shared,
         new WebViewPreviewProvider(),
         new ShellPreviewHandlerProvider()
     });
@@ -39,7 +40,7 @@ public partial class MainWindow
 
     private static TimeSpan GetPreviewLoadDelay(string? path)
     {
-        if (path is not null && new BuiltInImagePreviewProvider().CanPreview(path))
+        if (BuiltInImagePreviewProvider.CanPreviewPath(path))
             return TimeSpan.FromMilliseconds(30);
         return IsExcelPreviewExtension(path)
             ? TimeSpan.FromMilliseconds(400)
@@ -1198,11 +1199,16 @@ public partial class MainWindow
         if (selectedEntries.Count != 1)
         {
             _currentPreviewPath = null;
-            var imageProvider = new BuiltInImagePreviewProvider();
-            if (selectedEntries.All(entry => !entry.IsDirectory && imageProvider.CanPreview(entry.FullPath)))
+            if (AreAllSelectedEntriesPreviewableImages(selectedEntries))
             {
                 _previewCancellation = new CancellationTokenSource();
-                _ = ShowImageTilesAsync(selectedEntries.Take(4).Select(entry => entry.FullPath).ToArray(),
+                var tileCount = Math.Min(4, selectedEntries.Count);
+                var tilePaths = new string[tileCount];
+                for (var i = 0; i < tileCount; i++)
+                {
+                    tilePaths[i] = selectedEntries[i].FullPath;
+                }
+                _ = ShowImageTilesAsync(tilePaths,
                     selectedEntries.Count, generation, _previewCancellation.Token);
                 return;
             }
@@ -1225,6 +1231,20 @@ public partial class MainWindow
         _currentPreviewPath = entry.FullPath;
         _previewCancellation = new CancellationTokenSource();
         _ = LoadPreviewAsync(entry.FullPath, generation, requestId, source, _previewCancellation.Token);
+    }
+
+    private static bool AreAllSelectedEntriesPreviewableImages(IReadOnlyList<FileEntry> selectedEntries)
+    {
+        for (var i = 0; i < selectedEntries.Count; i++)
+        {
+            var entry = selectedEntries[i];
+            if (entry.IsDirectory || !BuiltInImagePreviewProvider.CanPreviewPath(entry.FullPath))
+            {
+                return false;
+            }
+        }
+
+        return selectedEntries.Count > 0;
     }
 
     private async Task ShowNoSelectionDelayedAsync(int generation, string requestId, string source)
@@ -2090,7 +2110,7 @@ public partial class MainWindow
         }
         else
         {
-            var textProvider = new BuiltInTextPreviewProvider();
+            var textProvider = SharedTextPreviewProvider;
             if (!textProvider.CanPreview(path))
             {
                 PreviewDiagnostics.Info("PreviewShell", $"Fallback skipped requestId=\"{requestId}\" path=\"{path}\" ext=\"{ext}\" reason=\"not-text-preview-type\"");

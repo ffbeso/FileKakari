@@ -134,43 +134,54 @@ internal static class Stage5PerformanceChecks
         foreach (var ext in supported)
         {
             var path = $@"C:\dummy\image{ext}";
-            Require(new BuiltInImagePreviewProvider().CanPreview(path), $"Expected supported image path: {path}");
+            Require(BuiltInImagePreviewProvider.IsSupportedExtension(ext), $"Expected supported extension: {ext}");
+            Require(BuiltInImagePreviewProvider.CanPreviewPath(path), $"Expected supported image path: {path}");
+            Require(BuiltInImagePreviewProvider.Shared.CanPreview(path), $"Expected Shared.CanPreview true: {path}");
         }
         foreach (var ext in unsupported)
         {
             var path = $@"C:\dummy\file{ext}";
-            Require(!new BuiltInImagePreviewProvider().CanPreview(path), $"Expected unsupported image path: {path}");
+            Require(!BuiltInImagePreviewProvider.IsSupportedExtension(ext), $"Expected unsupported extension: {ext}");
+            Require(!BuiltInImagePreviewProvider.CanPreviewPath(path), $"Expected unsupported image path: {path}");
+            Require(!BuiltInImagePreviewProvider.Shared.CanPreview(path), $"Expected Shared.CanPreview false: {path}");
         }
+        Require(!BuiltInImagePreviewProvider.CanPreviewPath(null), "Expected null path to return false.");
+        Require(!BuiltInImagePreviewProvider.CanPreviewPath(""), "Expected empty path to return false.");
+        Require(!BuiltInImagePreviewProvider.IsSupportedExtension((string?)null), "Expected null extension to return false.");
+
+        // Verify zero-allocation extension check across repeated selection changes
+        string[] paths =
+        [
+            @"C:\dummy\photos\img001.png",
+            @"C:\dummy\photos\img002.JPG",
+            @"C:\dummy\docs\sheet.xlsx",
+            @"C:\dummy\docs\readme.md"
+        ];
+        for (var i = 0; i < 100; i++)
+        {
+            _ = BuiltInImagePreviewProvider.CanPreviewPath(paths[i & 3]);
+        }
+
+        const int iterations = 200_000;
+        var sw = Stopwatch.StartNew();
+        var allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        var hits = 0;
+        for (var i = 0; i < iterations; i++)
+        {
+            if (BuiltInImagePreviewProvider.CanPreviewPath(paths[i & 3]))
+            {
+                hits++;
+            }
+        }
+        var alloc = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+        sw.Stop();
+
+        Require(hits == 100_000, $"Unexpected image extension hit count: {hits}.");
+        Require(alloc == 0, $"BuiltInImagePreviewProvider.CanPreviewPath allocated {alloc} bytes across {iterations} calls.");
 
         if (Environment.GetEnvironmentVariable("FILEKAKARI_STAGE5_BENCH") == "1")
         {
-            const int iterations = 200_000;
-            string[] paths =
-            [
-                @"C:\dummy\photos\img001.png",
-                @"C:\dummy\photos\img002.JPG",
-                @"C:\dummy\docs\sheet.xlsx",
-                @"C:\dummy\docs\readme.md"
-            ];
-
-            for (var i = 0; i < 100; i++)
-            {
-                _ = new BuiltInImagePreviewProvider().CanPreview(paths[i & 3]);
-            }
-
-            var sw = Stopwatch.StartNew();
-            var allocBefore = GC.GetAllocatedBytesForCurrentThread();
-            var hits = 0;
-            for (var i = 0; i < iterations; i++)
-            {
-                if (new BuiltInImagePreviewProvider().CanPreview(paths[i & 3]))
-                {
-                    hits++;
-                }
-            }
-            var alloc = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
-            sw.Stop();
-            Console.WriteLine($"[Stage5Bench.ImageCanPreview] mode=before iterations={iterations} hits={hits} ms={sw.Elapsed.TotalMilliseconds:F2} alloc={alloc}");
+            Console.WriteLine($"[Stage5Bench.ImageCanPreview] mode=after iterations={iterations} hits={hits} ms={sw.Elapsed.TotalMilliseconds:F2} alloc={alloc}");
         }
 
         return Task.CompletedTask;

@@ -8,7 +8,7 @@ namespace FileKakari;
 // Each tile owns its cancellation and image; removing it cannot update a new selection.
 public sealed class ImagePreviewTile : Border, IDisposable
 {
-    private readonly BuiltInImagePreviewProvider _provider = new();
+    private static readonly BuiltInImagePreviewProvider _provider = BuiltInImagePreviewProvider.Shared;
     private readonly CancellationTokenSource _lifetime;
     private readonly CancellationToken _token;
     private CancellationTokenSource? _resize;

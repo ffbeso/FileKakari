@@ -13,17 +13,34 @@ public sealed partial class BuiltInImagePreviewProvider : IFilePreviewProvider
     // before they open a file; a codec already running is allowed to finish safely.
     private static readonly SemaphoreSlim DecodeGate = new(1, 1);
     public const long MaxImageBytes = 32L * 1024 * 1024;
+    public static BuiltInImagePreviewProvider Shared { get; } = new();
 
-    private static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase)
+    public static bool IsSupportedExtension(ReadOnlySpan<char> extension)
     {
-        ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"
-    };
-
-    public bool CanPreview(string filePath)
-    {
-        var extension = Path.GetExtension(filePath);
-        return ImageExtensions.Contains(extension);
+        return extension.Equals(".png", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".gif", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".bmp", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".webp", StringComparison.OrdinalIgnoreCase);
     }
+
+    public static bool IsSupportedExtension(string? extension)
+    {
+        return !string.IsNullOrEmpty(extension) && IsSupportedExtension(extension.AsSpan());
+    }
+
+    public static bool CanPreviewPath(string? filePath)
+    {
+        if (string.IsNullOrEmpty(filePath))
+        {
+            return false;
+        }
+
+        return IsSupportedExtension(Path.GetExtension(filePath.AsSpan()));
+    }
+
+    public bool CanPreview(string filePath) => CanPreviewPath(filePath);
 
     public async Task<FilePreviewResult> CreatePreviewAsync(PreviewRequest request, CancellationToken cancellationToken)
     {

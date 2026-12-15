@@ -251,11 +251,17 @@ public sealed class PreviewHostSessionCoordinator
             }
 
             // 3. Register completion watcher BEFORE GetSizePx/SendLoadPreview to avoid missing immediate responses/disconnects
-            var pending = new PendingAttempt(host, request.BaseRequestId, effectiveRequestId, request.Generation, attempt);
+            using var timeoutCts = new CancellationTokenSource(loadTimeout);
+            using var pending = new PendingAttempt(
+                host,
+                request.BaseRequestId,
+                effectiveRequestId,
+                request.Generation,
+                attempt,
+                cancellationToken,
+                timeoutCts.Token);
             SetActiveAttempt(pending);
 
-            using var timeoutCts = new CancellationTokenSource(loadTimeout);
-            using var sendLinkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
             using var cancelReg = cancellationToken.Register(() => pending.TryComplete(AttemptResult.Cancelled("caller-canceled")));
             using var timeoutReg = timeoutCts.Token.Register(() => pending.TryComplete(AttemptResult.HostFault("load-timeout")));
 
@@ -295,14 +301,15 @@ public sealed class PreviewHostSessionCoordinator
                         }
                         else
                         {
-                            // Race SendLoadPreviewAsync against pending.Task so a hung IPC send still honors loadTimeout.
+                            // Race SendLoadPreviewAsync against pending.Task so a hung IPC send still honors loadTimeout
+                            // and CancelActiveAttempt cancels pending.SendCancellationToken directly.
                             var sendTask = SendLoadGuardedAsync(
                                 host,
                                 request,
                                 Math.Max(1, wPx),
                                 Math.Max(1, hPx),
                                 effectiveRequestId,
-                                sendLinkedCts.Token,
+                                pending.SendCancellationToken,
                                 pending);
                             var sendOrPending = await Task.WhenAny(sendTask, pending.Task).ConfigureAwait(false);
                             if (!ReferenceEquals(sendOrPending, sendTask))
@@ -765,17 +772,28 @@ public sealed class PreviewHostSessionCoordinator
         }
     }
 
-    private sealed class PendingAttempt
+    private sealed class PendingAttempt : IDisposable
     {
         private readonly TaskCompletionSource<AttemptResult> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly CancellationTokenSource _sendCts;
+        private readonly object _sendCtsLock = new();
+        private bool _sendCtsDisposed;
 
-        public PendingAttempt(IPreviewHostInstance host, string baseRequestId, string requestId, int generation, int attemptNumber)
+        public PendingAttempt(
+            IPreviewHostInstance host,
+            string baseRequestId,
+            string requestId,
+            int generation,
+            int attemptNumber,
+            CancellationToken callerToken,
+            CancellationToken timeoutToken)
         {
             Host = host;
             BaseRequestId = baseRequestId;
             RequestId = requestId;
             Generation = generation;
             AttemptNumber = attemptNumber;
+            _sendCts = CancellationTokenSource.CreateLinkedTokenSource(callerToken, timeoutToken);
         }
 
         public IPreviewHostInstance Host { get; }
@@ -784,8 +802,57 @@ public sealed class PreviewHostSessionCoordinator
         public int Generation { get; }
         public int AttemptNumber { get; }
         public Task<AttemptResult> Task => _tcs.Task;
+        public CancellationToken SendCancellationToken => _sendCts.Token;
 
-        public bool TryComplete(AttemptResult result) => _tcs.TrySetResult(result);
+        public bool TryComplete(AttemptResult result)
+        {
+            if (!_tcs.TrySetResult(result))
+            {
+                return false;
+            }
+
+            // Immediately cancel any waiting IPC send for this attempt on cancellation or host fault,
+            // without depending on whether the caller's CancellationToken has been cancelled.
+            if (result.Kind is AttemptResultKind.Cancelled or AttemptResultKind.HostFault)
+            {
+                CancelSend();
+            }
+
+            return true;
+        }
+
+        private void CancelSend()
+        {
+            lock (_sendCtsLock)
+            {
+                if (_sendCtsDisposed)
+                {
+                    return;
+                }
+
+                try
+                {
+                    _sendCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_sendCtsLock)
+            {
+                if (_sendCtsDisposed)
+                {
+                    return;
+                }
+
+                _sendCtsDisposed = true;
+                _sendCts.Dispose();
+            }
+        }
     }
 
     private enum AttemptResultKind

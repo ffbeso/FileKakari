@@ -287,13 +287,19 @@ public sealed class PreviewHostProcessManager : IDisposable
         var json = JsonSerializer.Serialize(message);
         PreviewDiagnostics.Info("PreviewHost", $"[IPC Send START] req=\"{reqId}\" msgType={message.Type} hostPid={HostProcessId} pipeConnected={_pipeClient?.IsConnected}");
 
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, cancellationToken);
         var lockAcquired = false;
         var writeStarted = false;
         try
         {
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, cancellationToken);
             await _sendLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
             lockAcquired = true;
+
+            if (linkedCts.IsCancellationRequested)
+            {
+                PreviewDiagnostics.Info("PreviewHost", $"[IPC Send CANCELED] req=\"{reqId}\" msgType={message.Type} stage=after-lock-before-write hostPid={HostProcessId}");
+                return false;
+            }
 
             if (_writer is null || !IsConnected)
             {
@@ -314,6 +320,11 @@ public sealed class PreviewHostProcessManager : IDisposable
             {
                 NotifyDisconnected("send-canceled-during-write");
             }
+            return false;
+        }
+        catch (ObjectDisposedException) when (Volatile.Read(ref _disposeState) != 0 || cancellationToken.IsCancellationRequested)
+        {
+            PreviewDiagnostics.Info("PreviewHost", $"[IPC Send CANCELED] req=\"{reqId}\" msgType={message.Type} stage=disposed writeStarted={writeStarted} hostPid={HostProcessId}");
             return false;
         }
         catch (Exception ex)

@@ -29,6 +29,7 @@ internal static class PreviewHostRecoveryChecks
         await checkAsync("preview-host-stale-request-not-sent-after-delayed-get-size", VerifyStaleRequestNotSentAfterDelayedGetSizeAsync);
         await checkAsync("preview-host-attach-hang-times-out-and-recovers", VerifyAttachHangTimesOutAndRecoversAsync);
         await checkAsync("preview-host-process-manager-send-lock-timeout", VerifyProcessManagerSendLockTimeoutAsync);
+        await checkAsync("preview-host-cancel-active-attempt-cancels-pending-send", VerifyCancelActiveAttemptCancelsPendingSendOnRealPipeAsync);
     }
 
     private static async Task VerifyLoadTimeoutRecoveryAsync()
@@ -738,6 +739,281 @@ internal static class PreviewHostRecoveryChecks
             closePipeTcs.TrySetResult();
             await mgr.DisposeAsync();
             await serverTask;
+        }
+    }
+
+    private static async Task VerifyCancelActiveAttemptCancelsPendingSendOnRealPipeAsync()
+    {
+        var pipeName = $"FileKakari.TestCancelSend.{Guid.NewGuid():N}";
+        var receivedLoadRequestIds = new ConcurrentQueue<string>();
+        var receivedUnloadRequestIds = new ConcurrentQueue<string>();
+        var unloadReceivedTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bLoadedOnServerTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopServerCts = new CancellationTokenSource();
+
+        var serverPipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                await serverPipe.WaitForConnectionAsync(stopServerCts.Token);
+                using var reader = new StreamReader(serverPipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 1024, leaveOpen: true);
+                using var writer = new StreamWriter(serverPipe, new UTF8Encoding(false), bufferSize: 1024, leaveOpen: true);
+
+                var initLine = await reader.ReadLineAsync(stopServerCts.Token);
+                if (initLine is null) return;
+
+                await writer.WriteLineAsync(JsonSerializer.Serialize(new ReadyEvent { ProtocolVersion = 1, HostProcessId = 6161 }));
+                await writer.FlushAsync();
+
+                while (!stopServerCts.IsCancellationRequested && serverPipe.IsConnected)
+                {
+                    var line = await reader.ReadLineAsync(stopServerCts.Token);
+                    if (line is null) break;
+
+                    using var doc = JsonDocument.Parse(line);
+                    var type = doc.RootElement.GetProperty("type").GetString();
+                    var reqId = doc.RootElement.TryGetProperty("requestId", out var r) ? r.GetString() ?? "" : "";
+
+                    if (type == "LoadPreview")
+                    {
+                        receivedLoadRequestIds.Enqueue(reqId);
+                        var filePath = doc.RootElement.GetProperty("filePath").GetString() ?? "";
+                        await writer.WriteLineAsync(JsonSerializer.Serialize(new PreviewLoadedEvent
+                        {
+                            RequestId = reqId,
+                            PaneId = "primary",
+                            FilePath = filePath,
+                            ElapsedMs = 5
+                        }));
+                        await writer.FlushAsync();
+                        if (reqId == "req-after-supersede-B")
+                        {
+                            bLoadedOnServerTcs.TrySetResult(reqId);
+                        }
+                    }
+                    else if (type == "UnloadPreview")
+                    {
+                        receivedUnloadRequestIds.Enqueue(reqId);
+                        unloadReceivedTcs.TrySetResult(reqId);
+                        await writer.WriteLineAsync(JsonSerializer.Serialize(new PreviewUnloadedEvent
+                        {
+                            RequestId = reqId,
+                            PaneId = "primary"
+                        }));
+                        await writer.FlushAsync();
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+            finally
+            {
+                serverPipe.Dispose();
+            }
+        });
+
+        var factory = new RealPipePreviewHostFactory(pipeName, "token-cancel-send");
+        var coordinator = new PreviewHostSessionCoordinator(
+            factory,
+            attachTimeout: TimeSpan.FromSeconds(1),
+            defaultLoadTimeout: TimeSpan.FromSeconds(5),
+            officeLoadTimeout: TimeSpan.FromSeconds(5),
+            maxAutoRetries: 1);
+
+        try
+        {
+            // Warm up host once so we can hold its _sendLock deterministically.
+            var warmup = await coordinator.ExecuteLoadAsync(
+                CreateRequest("req-warmup", 1, @"C:\dummy\warmup.xlsx", () => true),
+                CancellationToken.None);
+            Require(warmup.Status == PreviewHostLoadStatus.Loaded, $"Warmup failed: {warmup.Status} ({warmup.Reason}).");
+            Require(factory.CreatedCount == 1 && factory.CurrentManager is not null, "Expected single real-pipe host after warmup.");
+
+            var sendLock = (SemaphoreSlim)typeof(PreviewHostProcessManager).GetField("_sendLock", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(factory.CurrentManager)!;
+
+            // Case 1: CancelActiveAttempt("settings-page-opened") WITHOUT cancelling caller CancellationToken
+            await sendLock.WaitAsync();
+            try
+            {
+                var loadTask = coordinator.ExecuteLoadAsync(
+                    CreateRequest("req-cancelled-settings", 2, @"C:\dummy\settings.xlsx", () => true),
+                    CancellationToken.None);
+
+                await WaitUntilSendWaitingAsync(sendLock, loadTask);
+                coordinator.CancelActiveAttempt("settings-page-opened");
+
+                var outcome = await loadTask.WaitAsync(TimeSpan.FromSeconds(2));
+                Require(outcome.Status == PreviewHostLoadStatus.Cancelled,
+                    $"Case 1 (settings-page-opened) expected Cancelled, got {outcome.Status} ({outcome.Reason}).");
+            }
+            finally
+            {
+                sendLock.Release();
+            }
+
+            await Task.Delay(80);
+            Require(!receivedLoadRequestIds.Contains("req-cancelled-settings"),
+                $"Cancelled LoadPreview (settings-page-opened) leaked to pipe after _sendLock release. Received={string.Join(",", receivedLoadRequestIds)}");
+            Require(factory.CreatedCount == 1 && factory.CurrentManager!.IsConnected,
+                "Case 1 caused unexpected host disconnect or restart.");
+
+            // Case 2: CancelActiveAttempt("superseded-by-schedule") WITHOUT cancelling caller CancellationToken, then run B
+            await sendLock.WaitAsync();
+            Task<PreviewHostLoadOutcome> supersededTask;
+            try
+            {
+                supersededTask = coordinator.ExecuteLoadAsync(
+                    CreateRequest("req-cancelled-superseded", 3, @"C:\dummy\superseded.xlsx", () => true),
+                    CancellationToken.None);
+
+                await WaitUntilSendWaitingAsync(sendLock, supersededTask);
+                coordinator.CancelActiveAttempt("superseded-by-schedule");
+
+                var supersededOutcome = await supersededTask.WaitAsync(TimeSpan.FromSeconds(2));
+                Require(supersededOutcome.Status == PreviewHostLoadStatus.Cancelled,
+                    $"Case 2 (superseded-by-schedule) expected Cancelled, got {supersededOutcome.Status} ({supersededOutcome.Reason}).");
+            }
+            finally
+            {
+                sendLock.Release();
+            }
+
+            var outcomeB = await coordinator.ExecuteLoadAsync(
+                CreateRequest("req-after-supersede-B", 4, @"C:\dummy\B.xlsx", () => true),
+                CancellationToken.None);
+            Require(outcomeB.Status == PreviewHostLoadStatus.Loaded, $"Follow-up request B failed: {outcomeB.Status} ({outcomeB.Reason}).");
+            await bLoadedOnServerTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+            Require(!receivedLoadRequestIds.Contains("req-cancelled-superseded"),
+                $"Cancelled LoadPreview (superseded-by-schedule) leaked to pipe after _sendLock release. Received={string.Join(",", receivedLoadRequestIds)}");
+            Require(factory.CreatedCount == 1 && factory.CurrentManager!.IsConnected,
+                "Case 2 caused unexpected host disconnect or restart.");
+
+            // Case 3: UnloadPreviewAsync cancels waiting LoadPreview WITHOUT cancelling caller CancellationToken
+            await sendLock.WaitAsync();
+            Task<bool> unloadTask;
+            try
+            {
+                var loadBeforeUnload = coordinator.ExecuteLoadAsync(
+                    CreateRequest("req-cancelled-unload", 5, @"C:\dummy\unload.xlsx", () => true),
+                    CancellationToken.None);
+
+                await WaitUntilSendWaitingAsync(sendLock, loadBeforeUnload);
+                unloadTask = coordinator.UnloadPreviewAsync("primary", "req-unload-verify");
+
+                var unloadCancelOutcome = await loadBeforeUnload.WaitAsync(TimeSpan.FromSeconds(2));
+                Require(unloadCancelOutcome.Status == PreviewHostLoadStatus.Cancelled,
+                    $"Case 3 (UnloadPreviewAsync) expected Cancelled, got {unloadCancelOutcome.Status} ({unloadCancelOutcome.Reason}).");
+            }
+            finally
+            {
+                sendLock.Release();
+            }
+
+            var unloadSent = await unloadTask.WaitAsync(TimeSpan.FromSeconds(2));
+            Require(unloadSent, "UnloadPreviewAsync did not send after _sendLock release.");
+            await unloadReceivedTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await Task.Delay(50);
+
+            Require(!receivedLoadRequestIds.Contains("req-cancelled-unload"),
+                $"Cancelled LoadPreview (unload) leaked to pipe after _sendLock release. Received={string.Join(",", receivedLoadRequestIds)}");
+            Require(receivedUnloadRequestIds.Contains("req-unload-verify"),
+                "UnloadPreview command was not received by server.");
+            Require(factory.CreatedCount == 1 && factory.CurrentManager!.IsConnected,
+                "Case 3 caused unexpected host disconnect or restart.");
+        }
+        finally
+        {
+            stopServerCts.Cancel();
+            await coordinator.DisposeAsync();
+            await serverTask;
+            stopServerCts.Dispose();
+        }
+    }
+
+    private static async Task WaitUntilSendWaitingAsync(SemaphoreSlim sendLock, Task loadTask)
+    {
+        // Give ExecuteLoadAsync time to reach PreviewHostProcessManager._sendLock.WaitAsync.
+        for (var i = 0; i < 40; i++)
+        {
+            if (loadTask.IsCompleted)
+            {
+                return;
+            }
+            await Task.Delay(5);
+        }
+    }
+
+    private sealed class RealPipePreviewHostFactory : IPreviewHostFactory
+    {
+        private readonly string _pipeName;
+        private readonly string _token;
+
+        public RealPipePreviewHostFactory(string pipeName, string token)
+        {
+            _pipeName = pipeName;
+            _token = token;
+        }
+
+        public int CreatedCount { get; private set; }
+        public PreviewHostProcessManager? CurrentManager { get; private set; }
+
+        public async Task<IPreviewHostInstance?> CreateAndStartAsync(CancellationToken cancellationToken)
+        {
+            var manager = new PreviewHostProcessManager(null, _pipeName, _token, (_, _, _) => null);
+            var started = await manager.StartAsync(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2), cancellationToken);
+            if (!started)
+            {
+                await manager.DisposeAsync();
+                return null;
+            }
+
+            CreatedCount++;
+            CurrentManager = manager;
+            return new RealPipePreviewHostInstance(manager);
+        }
+    }
+
+    private sealed class RealPipePreviewHostInstance : IPreviewHostInstance
+    {
+        private readonly PreviewHostProcessManager _manager;
+
+        public RealPipePreviewHostInstance(PreviewHostProcessManager manager)
+        {
+            _manager = manager;
+            _manager.OnPreviewLoaded += HandleLoaded;
+            _manager.OnPreviewFailed += HandleFailed;
+            _manager.OnDisconnected += HandleDisconnected;
+        }
+
+        public int HostProcessId => _manager.HostProcessId;
+        public bool IsConnected => _manager.IsConnected;
+
+        public event Action<PreviewLoadedEvent>? PreviewLoaded;
+        public event Action<PreviewFailedEvent>? PreviewFailed;
+        public event Action<string>? Disconnected;
+
+        private void HandleLoaded(PreviewLoadedEvent evt) => PreviewLoaded?.Invoke(evt);
+        private void HandleFailed(PreviewFailedEvent evt) => PreviewFailed?.Invoke(evt);
+        private void HandleDisconnected(string reason) => Disconnected?.Invoke(reason);
+
+        public Task<bool> EnsureAttachedAsync(string requestId, TimeSpan timeout, CancellationToken cancellationToken)
+            => Task.FromResult(_manager.IsConnected);
+
+        public Task<bool> SendLoadPreviewAsync(string paneId, string filePath, string clsid, int widthPx, int heightPx, string requestId, CancellationToken cancellationToken = default)
+            => _manager.LoadPreviewAsync(paneId, filePath, clsid, widthPx, heightPx, requestId, cancellationToken);
+
+        public Task<bool> SendUnloadPreviewAsync(string paneId, string requestId)
+            => _manager.UnloadPreviewAsync(paneId, requestId);
+
+        public Task DisposeAsync()
+        {
+            _manager.OnPreviewLoaded -= HandleLoaded;
+            _manager.OnPreviewFailed -= HandleFailed;
+            _manager.OnDisconnected -= HandleDisconnected;
+            return _manager.DisposeAsync();
         }
     }
 

@@ -536,11 +536,14 @@ public partial class MainWindow
             && activePane is not null
             && IsPreviewAwaitingExplicitSelection(activePane, out var awaitSource))
         {
-            PreviewDiagnostics.Info(
-                "Preview",
-                $"RefreshPreviewForActiveSelection skipped source=\"{source}\" reason=\"awaiting-explicit-selection\" " +
-                $"sessionId=\"{FindSessionContainingPane(activePane)?.Id ?? "null"}\" paneId=\"{activePane.Id}\" " +
-                $"previewAwaitSource=\"{awaitSource}\"");
+            if (PreviewDiagnostics.IsEnabled)
+            {
+                PreviewDiagnostics.Info(
+                    "Preview",
+                    $"RefreshPreviewForActiveSelection skipped source=\"{source}\" reason=\"awaiting-explicit-selection\" " +
+                    $"sessionId=\"{FindSessionContainingPane(activePane)?.Id ?? "null"}\" paneId=\"{activePane.Id}\" " +
+                    $"previewAwaitSource=\"{awaitSource}\"");
+            }
             return;
         }
 
@@ -593,10 +596,13 @@ public partial class MainWindow
             _previewExplicitSelectionIntent = null;
         }
 
-        PerfLog.WriteVerbose(
-            $"preview-await source={source} sessionId={targetSession?.Id ?? "null"} paneId={targetPane?.Id ?? "null"} " +
-            $"stateId={targetState?.Id ?? "null"} selectedItemExists={GetSelectedEntries().Count > 0} " +
-            $"previewCleared={IsPreviewPaneActuallyVisible} previewAwaitingExplicitSelection={_previewAwaitState is not null}");
+        if (PerfLog.IsVerboseWriteActive)
+        {
+            PerfLog.WriteVerbose(
+                $"preview-await source={source} sessionId={targetSession?.Id ?? "null"} paneId={targetPane?.Id ?? "null"} " +
+                $"stateId={targetState?.Id ?? "null"} selectedItemExists={GetSelectedEntries().Count > 0} " +
+                $"previewCleared={IsPreviewPaneActuallyVisible} previewAwaitingExplicitSelection={_previewAwaitState is not null}");
+        }
         if (IsPreviewPaneActuallyVisible)
         {
             _ = CancelAndClearPreviewAsync($"selection-restore:{source}");
@@ -633,11 +639,14 @@ public partial class MainWindow
             source,
             SelectionChangedRaised: false);
 
-        PerfLog.WriteVerbose(
-            $"preview-explicit-input inputSequenceId={inputSequenceId} source={source} " +
-            $"sessionId={_previewExplicitSelectionIntent.SessionId ?? "null"} paneId={pane.Id} stateId={state?.Id ?? "null"} " +
-            $"awaitStateMatched={awaitStateMatched} awaitStateCleared=false selectionChangedRaised=false " +
-            "explicitPreviewRequested=false duplicateSuppressed=false");
+        if (PerfLog.IsVerboseWriteActive)
+        {
+            PerfLog.WriteVerbose(
+                $"preview-explicit-input inputSequenceId={inputSequenceId} source={source} " +
+                $"sessionId={_previewExplicitSelectionIntent.SessionId ?? "null"} paneId={pane.Id} stateId={state?.Id ?? "null"} " +
+                $"awaitStateMatched={awaitStateMatched} awaitStateCleared=false selectionChangedRaised=false " +
+                "explicitPreviewRequested=false duplicateSuppressed=false");
+        }
 
         if (!deferCompletion)
         {
@@ -669,11 +678,14 @@ public partial class MainWindow
             inputSequenceId,
             deferCompletion: true);
 
-        PerfLog.WriteVerbose(
-            $"file-drag-input inputSequenceId={inputSequenceId} source=mouse-click " +
-            $"paneId={pane.Id} mouseDown=true dragCandidateCreated={dragCandidateCreated} " +
-            "dragThresholdExceeded=false dragStarted=false explicitClickCanceled=false " +
-            "mouseUp=false previewRequested=false duplicateSuppressed=false handled=false");
+        if (PerfLog.IsVerboseWriteActive)
+        {
+            PerfLog.WriteVerbose(
+                $"file-drag-input inputSequenceId={inputSequenceId} source=mouse-click " +
+                $"paneId={pane.Id} mouseDown=true dragCandidateCreated={dragCandidateCreated} " +
+                "dragThresholdExceeded=false dragStarted=false explicitClickCanceled=false " +
+                "mouseUp=false previewRequested=false duplicateSuppressed=false handled=false");
+        }
     }
 
     private void CancelPreviewExplicitMouseSelectionCandidateForDrag(
@@ -703,11 +715,14 @@ public partial class MainWindow
             _previewExplicitSelectionIntent = null;
         }
 
-        PerfLog.WriteVerbose(
-            $"file-drag-input inputSequenceId={candidate.InputSequenceId} source={source} " +
-            $"paneId={pane.Id} mouseDown=true dragCandidateCreated=true dragThresholdExceeded=true " +
-            "dragStarted=false explicitClickCanceled=true mouseUp=false previewRequested=false " +
-            "duplicateSuppressed=true handled=false");
+        if (PerfLog.IsVerboseWriteActive)
+        {
+            PerfLog.WriteVerbose(
+                $"file-drag-input inputSequenceId={candidate.InputSequenceId} source={source} " +
+                $"paneId={pane.Id} mouseDown=true dragCandidateCreated=true dragThresholdExceeded=true " +
+                "dragStarted=false explicitClickCanceled=true mouseUp=false previewRequested=false " +
+                "duplicateSuppressed=true handled=false");
+        }
     }
 
     private void CompletePreviewExplicitMouseSelectionCandidate(
@@ -735,18 +750,24 @@ public partial class MainWindow
                 _previewExplicitSelectionIntent = null;
             }
 
-            PerfLog.WriteVerbose(
-                $"file-drag-input inputSequenceId={candidate.InputSequenceId} source={source} paneId={pane.Id} " +
-                $"mouseDown=true dragCandidateCreated=true dragThresholdExceeded={exceededThreshold} " +
-                "dragStarted=false explicitClickCanceled=true mouseUp=true previewRequested=false " +
-                $"duplicateSuppressed=true skipReason={(e.ChangedButton != MouseButton.Left ? "non-left-mouse-up" : !selected ? "entry-not-selected" : "drag-threshold-exceeded")}");
+            if (PerfLog.IsVerboseWriteActive)
+            {
+                PerfLog.WriteVerbose(
+                    $"file-drag-input inputSequenceId={candidate.InputSequenceId} source={source} paneId={pane.Id} " +
+                    $"mouseDown=true dragCandidateCreated=true dragThresholdExceeded={exceededThreshold} " +
+                    "dragStarted=false explicitClickCanceled=true mouseUp=true previewRequested=false " +
+                    $"duplicateSuppressed=true skipReason={(e.ChangedButton != MouseButton.Left ? "non-left-mouse-up" : !selected ? "entry-not-selected" : "drag-threshold-exceeded")}");
+            }
             return;
         }
 
-        PerfLog.WriteVerbose(
-            $"file-drag-input inputSequenceId={candidate.InputSequenceId} source={source} paneId={pane.Id} " +
-            "mouseDown=true dragCandidateCreated=true dragThresholdExceeded=false dragStarted=false " +
-            "explicitClickCanceled=false mouseUp=true previewRequested=false duplicateSuppressed=false handled=false");
+        if (PerfLog.IsVerboseWriteActive)
+        {
+            PerfLog.WriteVerbose(
+                $"file-drag-input inputSequenceId={candidate.InputSequenceId} source={source} paneId={pane.Id} " +
+                "mouseDown=true dragCandidateCreated=true dragThresholdExceeded=false dragStarted=false " +
+                "explicitClickCanceled=false mouseUp=true previewRequested=false duplicateSuppressed=false handled=false");
+        }
         QueuePreviewExplicitSelectionInputCompletion(pane, candidate.InputSequenceId);
     }
 
@@ -763,9 +784,12 @@ public partial class MainWindow
             _previewExplicitSelectionIntent = null;
         }
 
-        PerfLog.WriteVerbose(
-            $"file-drag-input inputSequenceId={candidate.InputSequenceId} source=mouse-click paneId={candidate.PaneId} " +
-            $"explicitClickCanceled=true previewRequested=false duplicateSuppressed=true skipReason={skipReason}");
+        if (PerfLog.IsVerboseWriteActive)
+        {
+            PerfLog.WriteVerbose(
+                $"file-drag-input inputSequenceId={candidate.InputSequenceId} source=mouse-click paneId={candidate.PaneId} " +
+                $"explicitClickCanceled=true previewRequested=false duplicateSuppressed=true skipReason={skipReason}");
+        }
     }
 
     private void CompletePreviewRangeSelection(FolderPane? pane)
@@ -789,9 +813,12 @@ public partial class MainWindow
             || intent.InputSequenceId != inputSequenceId
             || !DoesPreviewOwnerMatch(intent, pane))
         {
-            PerfLog.WriteVerbose(
-                $"preview-explicit-input inputSequenceId={inputSequenceId} source=dispatcher " +
-                "explicitPreviewRequested=false duplicateSuppressed=true skipReason=superseded-or-owner-changed");
+            if (PerfLog.IsVerboseWriteActive)
+            {
+                PerfLog.WriteVerbose(
+                    $"preview-explicit-input inputSequenceId={inputSequenceId} source=dispatcher " +
+                    "explicitPreviewRequested=false duplicateSuppressed=true skipReason=superseded-or-owner-changed");
+            }
             return;
         }
 
@@ -805,22 +832,28 @@ public partial class MainWindow
         if (!ReferenceEquals(pane, GetActiveFolderPane())
             || GetFolderPaneListView(pane) is not { } listView)
         {
-            PerfLog.WriteVerbose(
-                $"preview-explicit-input inputSequenceId={inputSequenceId} source={intent.Source} " +
-                $"sessionId={intent.SessionId ?? "null"} paneId={pane.Id} stateId={pane.ActiveTabState?.Id ?? "null"} " +
-                $"awaitStateMatched={awaitStateMatched} awaitStateCleared={awaitStateMatched} " +
-                $"selectionChangedRaised={intent.SelectionChangedRaised} explicitPreviewRequested=false duplicateSuppressed=false " +
-                "skipReason=inactive-or-unresolved-pane");
+            if (PerfLog.IsVerboseWriteActive)
+            {
+                PerfLog.WriteVerbose(
+                    $"preview-explicit-input inputSequenceId={inputSequenceId} source={intent.Source} " +
+                    $"sessionId={intent.SessionId ?? "null"} paneId={pane.Id} stateId={pane.ActiveTabState?.Id ?? "null"} " +
+                    $"awaitStateMatched={awaitStateMatched} awaitStateCleared={awaitStateMatched} " +
+                    $"selectionChangedRaised={intent.SelectionChangedRaised} explicitPreviewRequested=false duplicateSuppressed=false " +
+                    "skipReason=inactive-or-unresolved-pane");
+            }
             return;
         }
 
         var selectedEntries = listView.SelectedItems.OfType<FileEntry>().ToList();
-        PerfLog.WriteVerbose(
-            $"preview-explicit-input inputSequenceId={inputSequenceId} source={intent.Source} " +
-            $"sessionId={intent.SessionId ?? "null"} paneId={pane.Id} stateId={pane.ActiveTabState?.Id ?? "null"} " +
-            $"awaitStateMatched={awaitStateMatched} awaitStateCleared={awaitStateMatched} " +
-            $"selectionChangedRaised={intent.SelectionChangedRaised} explicitPreviewRequested=true duplicateSuppressed=false " +
-            $"awaitSource={awaitSource}");
+        if (PerfLog.IsVerboseWriteActive)
+        {
+            PerfLog.WriteVerbose(
+                $"preview-explicit-input inputSequenceId={inputSequenceId} source={intent.Source} " +
+                $"sessionId={intent.SessionId ?? "null"} paneId={pane.Id} stateId={pane.ActiveTabState?.Id ?? "null"} " +
+                $"awaitStateMatched={awaitStateMatched} awaitStateCleared={awaitStateMatched} " +
+                $"selectionChangedRaised={intent.SelectionChangedRaised} explicitPreviewRequested=true duplicateSuppressed=false " +
+                $"awaitSource={awaitSource}");
+        }
         RequestPreviewFromUserSelection(pane, selectedEntries, $"explicit-input:{intent.Source}:{inputSequenceId}");
     }
 
@@ -833,10 +866,13 @@ public partial class MainWindow
         }
 
         _previewExplicitSelectionIntent = intent with { SelectionChangedRaised = true };
-        PerfLog.WriteVerbose(
-            $"preview-explicit-input inputSequenceId={intent.InputSequenceId} source={intent.Source} " +
-            $"sessionId={intent.SessionId ?? "null"} paneId={pane.Id} stateId={pane.ActiveTabState?.Id ?? "null"} " +
-            "selectionChangedRaised=true explicitPreviewRequested=false duplicateSuppressed=true");
+        if (PerfLog.IsVerboseWriteActive)
+        {
+            PerfLog.WriteVerbose(
+                $"preview-explicit-input inputSequenceId={intent.InputSequenceId} source={intent.Source} " +
+                $"sessionId={intent.SessionId ?? "null"} paneId={pane.Id} stateId={pane.ActiveTabState?.Id ?? "null"} " +
+                "selectionChangedRaised=true explicitPreviewRequested=false duplicateSuppressed=true");
+        }
         return true;
     }
 
@@ -849,9 +885,12 @@ public partial class MainWindow
 
         _previewAwaitState = null;
         _previewExplicitSelectionIntent = null;
-        PerfLog.WriteVerbose(
-            $"preview-await-released source={source} sessionId={FindSessionContainingPane(pane)?.Id ?? "null"} " +
-            $"paneId={pane.Id} stateId={pane.ActiveTabState?.Id ?? "null"} previewAwaitingExplicitSelection=false");
+        if (PerfLog.IsVerboseWriteActive)
+        {
+            PerfLog.WriteVerbose(
+                $"preview-await-released source={source} sessionId={FindSessionContainingPane(pane)?.Id ?? "null"} " +
+                $"paneId={pane.Id} stateId={pane.ActiveTabState?.Id ?? "null"} previewAwaitingExplicitSelection=false");
+        }
     }
 
     private bool DoesPreviewOwnerMatch(PreviewOwnerState owner, FolderPane pane)
@@ -864,15 +903,23 @@ public partial class MainWindow
 
     private void RequestPreviewFromUserSelection(FolderPane pane, IReadOnlyList<FileEntry> selectedEntries, string source)
     {
-        PerfLog.WriteVerbose(
-            $"preview-selection source={source} sessionId={FindSessionContainingPane(pane)?.Id ?? "null"} paneId={pane.Id} " +
-            $"selectedPath=\"{Path.GetFileName(selectedEntries.Count == 1 ? selectedEntries[0].FullPath : "")}\" " +
-            "selectionChangeOrigin=user previewSuppressed=false previewRequested=true");
+        if (PerfLog.IsVerboseWriteActive)
+        {
+            PerfLog.WriteVerbose(
+                $"preview-selection source={source} sessionId={FindSessionContainingPane(pane)?.Id ?? "null"} paneId={pane.Id} " +
+                $"selectedPath=\"{Path.GetFileName(selectedEntries.Count == 1 ? selectedEntries[0].FullPath : "")}\" " +
+                "selectionChangeOrigin=user previewSuppressed=false previewRequested=true");
+        }
         SchedulePreview(selectedEntries, source);
     }
 
     private void LogPreviewSelectionSuppressed(FolderPane pane, IReadOnlyList<FileEntry> selectedEntries, string source, string origin, string skipReason)
     {
+        if (!PerfLog.IsVerboseWriteActive)
+        {
+            return;
+        }
+
         PerfLog.WriteVerbose(
             $"preview-selection source={source} sessionId={FindSessionContainingPane(pane)?.Id ?? "null"} paneId={pane.Id} " +
             $"selectedPath=\"{Path.GetFileName(selectedEntries.Count == 1 ? selectedEntries[0].FullPath : "")}\" " +
@@ -999,12 +1046,15 @@ public partial class MainWindow
             return false;
         }
 
-        PreviewDiagnostics.Info(
-            "Preview",
-            $"preview-duplicate-skip source=\"{source}\" requestedKey=\"{FormatPreviewDisplayKey(requestedKey)}\" " +
-            $"currentKey=\"{FormatPreviewDisplayKey(current.Key)}\" currentState={current.State} " +
-            $"currentRequestId=\"{current.RequestId}\" duplicateSuppressed=true forcedRefresh=false " +
-            "suppressionReason=\"same-active-preview\"");
+        if (PreviewDiagnostics.IsEnabled)
+        {
+            PreviewDiagnostics.Info(
+                "Preview",
+                $"preview-duplicate-skip source=\"{source}\" requestedKey=\"{FormatPreviewDisplayKey(requestedKey)}\" " +
+                $"currentKey=\"{FormatPreviewDisplayKey(current.Key)}\" currentState={current.State} " +
+                $"currentRequestId=\"{current.RequestId}\" duplicateSuppressed=true forcedRefresh=false " +
+                "suppressionReason=\"same-active-preview\"");
+        }
         return true;
     }
 
@@ -1073,6 +1123,11 @@ public partial class MainWindow
         bool forcedRefresh,
         string reason)
     {
+        if (!PreviewDiagnostics.IsEnabled)
+        {
+            return;
+        }
+
         PreviewDiagnostics.Info(
             "Preview",
             $"{eventName} source=\"{source}\" key=\"{FormatPreviewDisplayKey(request.Key)}\" " +
@@ -2164,6 +2219,11 @@ public partial class MainWindow
         string source,
         string? encodingName)
     {
+        if (!PreviewDiagnostics.IsVerboseWriteActive)
+        {
+            return;
+        }
+
         var lineCount = CountLines(text);
         PreviewDiagnostics.Verbose(
             "Preview",

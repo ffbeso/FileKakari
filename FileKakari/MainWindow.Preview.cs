@@ -1596,14 +1596,14 @@ public partial class MainWindow
             return isAttached;
         }
 
-        public Task<bool> SendLoadPreviewAsync(string paneId, string filePath, string clsid, int widthPx, int heightPx, string requestId)
+        public Task<bool> SendLoadPreviewAsync(string paneId, string filePath, string clsid, int widthPx, int heightPx, string requestId, CancellationToken cancellationToken = default)
         {
             if (Volatile.Read(ref _disposed) != 0)
             {
                 return Task.FromResult(false);
             }
 
-            return _manager.LoadPreviewAsync(paneId, filePath, clsid, widthPx, heightPx, requestId);
+            return _manager.LoadPreviewAsync(paneId, filePath, clsid, widthPx, heightPx, requestId, cancellationToken);
         }
 
         public Task<bool> SendUnloadPreviewAsync(string paneId, string requestId)

@@ -25,6 +25,10 @@ internal static class PreviewHostRecoveryChecks
         await checkAsync("preview-host-no-restart-on-handler-error-or-cancel", VerifyNoRestartOnHandlerErrorOrCancelAsync);
         await checkAsync("preview-host-process-manager-ipc-and-nonblocking-dispose", VerifyProcessManagerIpcAndNonBlockingDisposeAsync);
         await checkAsync("preview-host-server-queue-skips-superseded-and-clears-on-unload", VerifyPreviewHostServerQueueBehaviorAsync);
+        await checkAsync("preview-host-recovery-when-send-load-hangs", VerifySendLoadHangTimesOutAndRecoversAsync);
+        await checkAsync("preview-host-stale-request-not-sent-after-delayed-get-size", VerifyStaleRequestNotSentAfterDelayedGetSizeAsync);
+        await checkAsync("preview-host-attach-hang-times-out-and-recovers", VerifyAttachHangTimesOutAndRecoversAsync);
+        await checkAsync("preview-host-process-manager-send-lock-timeout", VerifyProcessManagerSendLockTimeoutAsync);
     }
 
     private static async Task VerifyLoadTimeoutRecoveryAsync()
@@ -514,6 +518,229 @@ internal static class PreviewHostRecoveryChecks
         return Task.CompletedTask;
     }
 
+    private static async Task VerifySendLoadHangTimesOutAndRecoversAsync()
+    {
+        var releaseHungSend = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = new FakePreviewHostFactory();
+        factory.EnqueueHost(host => host.CustomSendLoadAsync = (_, _, _, _, _, _) => releaseHungSend.Task);
+        factory.EnqueueHost(host => host.LoadBehavior = (reqId, path, h) =>
+        {
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(15);
+                h.EmitLoaded(reqId, path);
+            });
+            return LoadBehaviorResult.Sent;
+        });
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            factory,
+            attachTimeout: TimeSpan.FromMilliseconds(100),
+            defaultLoadTimeout: TimeSpan.FromMilliseconds(80),
+            officeLoadTimeout: TimeSpan.FromMilliseconds(80),
+            maxAutoRetries: 1);
+
+        var loadTask = coordinator.ExecuteLoadAsync(
+            CreateRequest("req-send-hang", 1, @"C:\dummy\hang-send.xlsx", () => true),
+            CancellationToken.None);
+
+        var completedInTime = await Task.WhenAny(loadTask, Task.Delay(TimeSpan.FromSeconds(2))) == loadTask;
+        Require(completedInTime, "ExecuteLoadAsync hung when SendLoadPreviewAsync never completed.");
+
+        var outcome = await loadTask;
+        Require(outcome.Status == PreviewHostLoadStatus.Loaded, $"Expected Loaded after send-hang timeout recovery, got {outcome.Status} ({outcome.Reason}).");
+        Require(outcome.Attempts == 2 && outcome.RecoveryCount == 1, $"Expected 2 attempts / 1 recovery, got attempts={outcome.Attempts} recoveries={outcome.RecoveryCount}.");
+        Require(outcome.EffectiveRequestId == "req-send-hang-r1", $"Expected retry requestId 'req-send-hang-r1', got '{outcome.EffectiveRequestId}'.");
+        Require(factory.CreatedHosts.Count == 2 && factory.CreatedHosts[0].Disposed, "Hung host was not disposed and replaced.");
+
+        // Releasing the old hung send after recovery must not interfere with the new host.
+        releaseHungSend.TrySetResult(false);
+        await Task.Delay(25);
+        Require(!factory.CreatedHosts[1].Disposed && factory.CreatedHosts[1].IsConnected, "Delayed completion of old hung send interfered with recovered host.");
+
+        var followUp = await coordinator.ExecuteLoadAsync(
+            CreateRequest("req-after-send-hang", 2, @"C:\dummy\next.xlsx", () => true),
+            CancellationToken.None);
+        Require(followUp.Status == PreviewHostLoadStatus.Loaded && factory.CreatedHosts.Count == 2,
+            $"Follow-up load on recovered host failed or caused extra restart: status={followUp.Status} hosts={factory.CreatedHosts.Count}.");
+
+        await coordinator.DisposeAsync();
+    }
+
+    private static async Task VerifyStaleRequestNotSentAfterDelayedGetSizeAsync()
+    {
+        var factory = new FakePreviewHostFactory();
+        FakePreviewHostInstance? sharedHost = null;
+        factory.EnqueueHost(host =>
+        {
+            sharedHost = host;
+            host.LoadBehavior = (reqId, path, h) =>
+            {
+                h.EmitLoaded(reqId, path);
+                return LoadBehaviorResult.Sent;
+            };
+        });
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            factory,
+            attachTimeout: TimeSpan.FromMilliseconds(150),
+            defaultLoadTimeout: TimeSpan.FromMilliseconds(500),
+            officeLoadTimeout: TimeSpan.FromMilliseconds(500),
+            maxAutoRetries: 1);
+
+        var activeGeneration = 1;
+        var aSizeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseASize = new TaskCompletionSource<(int, int)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var ctsA = new CancellationTokenSource();
+
+        var requestA = new PreviewHostLoadRequest(
+            BaseRequestId: "req-A-delayed-size",
+            Generation: 1,
+            PaneId: "primary",
+            FilePath: @"C:\dummy\A.xlsx",
+            Clsid: "{00020827-0000-0000-C000-000000000046}",
+            GetSizePxAsync: () =>
+            {
+                aSizeEntered.TrySetResult();
+                return releaseASize.Task;
+            },
+            IsStillValid: () => activeGeneration == 1);
+
+        var taskA = coordinator.ExecuteLoadAsync(requestA, ctsA.Token);
+        await aSizeEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // While A is waiting for GetSizePxAsync, user selects B; B completes on the same host.
+        activeGeneration = 2;
+        ctsA.Cancel();
+
+        var requestB = CreateRequest("req-B-current", 2, @"C:\dummy\B.xlsx", () => activeGeneration == 2);
+        var outcomeB = await coordinator.ExecuteLoadAsync(requestB, CancellationToken.None);
+        Require(outcomeB.Status == PreviewHostLoadStatus.Loaded, $"Request B did not load: {outcomeB.Status} ({outcomeB.Reason}).");
+
+        // Now complete A's delayed GetSizePxAsync; A must NOT send LoadPreview to the host.
+        releaseASize.TrySetResult((800, 600));
+        var outcomeA = await taskA.WaitAsync(TimeSpan.FromSeconds(2));
+        Require(outcomeA.Status == PreviewHostLoadStatus.Cancelled, $"Expected request A to be Cancelled, got {outcomeA.Status}.");
+        await Task.Delay(25);
+
+        Require(sharedHost is not null, "Shared host was not created.");
+        Require(!sharedHost!.SentLoadRequestIds.Contains("req-A-delayed-size"),
+            $"Stale request A was sent after delayed GetSizePxAsync. Sent={string.Join(",", sharedHost.SentLoadRequestIds)}");
+        Require(sharedHost.SentLoadRequestIds.SequenceEqual(["req-B-current"]),
+            $"Unexpected load requests sent to host: {string.Join(",", sharedHost.SentLoadRequestIds)}");
+
+        // Sub-case 2: GetSizePxAsync completes synchronously right as IsStillValid becomes false (even without CancellationToken)
+        var stillValidC = true;
+        var requestC = new PreviewHostLoadRequest(
+            BaseRequestId: "req-C-invalid-after-size",
+            Generation: 3,
+            PaneId: "primary",
+            FilePath: @"C:\dummy\C.xlsx",
+            Clsid: "{00020827-0000-0000-C000-000000000046}",
+            GetSizePxAsync: () =>
+            {
+                stillValidC = false;
+                return Task.FromResult((800, 600));
+            },
+            IsStillValid: () => stillValidC);
+
+        var outcomeC = await coordinator.ExecuteLoadAsync(requestC, CancellationToken.None);
+        Require(outcomeC.Status == PreviewHostLoadStatus.Cancelled, $"Expected request C to be Cancelled after size invalidated, got {outcomeC.Status}.");
+        Require(!sharedHost.SentLoadRequestIds.Contains("req-C-invalid-after-size"),
+            $"Stale request C was sent even though IsStillValid became false during GetSizePxAsync. Sent={string.Join(",", sharedHost.SentLoadRequestIds)}");
+
+        await coordinator.DisposeAsync();
+    }
+
+    private static async Task VerifyAttachHangTimesOutAndRecoversAsync()
+    {
+        var neverCompletesAttach = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = new FakePreviewHostFactory();
+        factory.EnqueueHost(host => host.CustomEnsureAttachedAsync = (_, _, _) => neverCompletesAttach.Task);
+        factory.EnqueueHost(host => host.LoadBehavior = (reqId, path, h) =>
+        {
+            h.EmitLoaded(reqId, path);
+            return LoadBehaviorResult.Sent;
+        });
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            factory,
+            attachTimeout: TimeSpan.FromMilliseconds(80),
+            defaultLoadTimeout: TimeSpan.FromMilliseconds(200),
+            officeLoadTimeout: TimeSpan.FromMilliseconds(200),
+            maxAutoRetries: 1);
+
+        var loadTask = coordinator.ExecuteLoadAsync(
+            CreateRequest("req-attach-hang", 1, @"C:\dummy\attach-hang.xlsx", () => true),
+            CancellationToken.None);
+
+        var completedInTime = await Task.WhenAny(loadTask, Task.Delay(TimeSpan.FromSeconds(2))) == loadTask;
+        Require(completedInTime, "ExecuteLoadAsync hung when EnsureAttachedAsync never completed.");
+
+        var outcome = await loadTask;
+        Require(outcome.Status == PreviewHostLoadStatus.Loaded && outcome.RecoveryCount == 1 && factory.CreatedHosts.Count == 2,
+            $"Attach-hang recovery failed: status={outcome.Status} recoveries={outcome.RecoveryCount} hosts={factory.CreatedHosts.Count}");
+        Require(factory.CreatedHosts[0].Disposed, "Attach-hung host was not disposed.");
+
+        neverCompletesAttach.TrySetResult(false);
+        await coordinator.DisposeAsync();
+    }
+
+    private static async Task VerifyProcessManagerSendLockTimeoutAsync()
+    {
+        var pipeName = $"FileKakari.TestSendLockTimeout.{Guid.NewGuid():N}";
+        var closePipeTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var serverPipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                await serverPipe.WaitForConnectionAsync();
+                using var reader = new StreamReader(serverPipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 1024, leaveOpen: true);
+                using var writer = new StreamWriter(serverPipe, new UTF8Encoding(false), bufferSize: 1024, leaveOpen: true);
+                _ = await reader.ReadLineAsync(); // Initialize
+                await writer.WriteLineAsync(JsonSerializer.Serialize(new ReadyEvent { ProtocolVersion = 1, HostProcessId = 5151 }));
+                await writer.FlushAsync();
+                await closePipeTcs.Task;
+            }
+            finally
+            {
+                serverPipe.Dispose();
+            }
+        });
+
+        var mgr = new PreviewHostProcessManager(null, pipeName, "token-lock", (_, _, _) => null);
+        try
+        {
+            var started = await mgr.StartAsync(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+            Require(started && mgr.IsConnected, "Manager failed to connect for send-lock timeout test.");
+
+            // Hold _sendLock to simulate a stalled preceding write.
+            var sendLock = (SemaphoreSlim)typeof(PreviewHostProcessManager).GetField("_sendLock", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(mgr)!;
+            await sendLock.WaitAsync();
+            try
+            {
+                using var sendTimeoutCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(80));
+                var sw = Stopwatch.StartNew();
+                var sent = await mgr.LoadPreviewAsync("primary", @"C:\dummy\locked.xlsx", "{00020827-0000-0000-C000-000000000046}", 800, 600, "req-locked", sendTimeoutCts.Token);
+                sw.Stop();
+
+                Require(!sent, "LoadPreviewAsync unexpectedly returned true while _sendLock was held.");
+                Require(sw.ElapsedMilliseconds < 1500, $"LoadPreviewAsync did not honor send cancellation timeout (elapsed={sw.ElapsedMilliseconds}ms).");
+            }
+            finally
+            {
+                sendLock.Release();
+            }
+        }
+        finally
+        {
+            closePipeTcs.TrySetResult();
+            await mgr.DisposeAsync();
+            await serverTask;
+        }
+    }
+
     private static PreviewHostLoadRequest CreateRequest(string requestId, int generation, string path, Func<bool> isStillValid)
     {
         return new PreviewHostLoadRequest(
@@ -582,6 +809,9 @@ internal static class PreviewHostRecoveryChecks
         public bool Disposed { get; private set; }
         public bool AttachResult { get; set; } = true;
         public int TotalEventSubscriberCount => Volatile.Read(ref _subscriberCount);
+        public ConcurrentQueue<string> SentLoadRequestIds { get; } = new();
+        public Func<string, TimeSpan, CancellationToken, Task<bool>>? CustomEnsureAttachedAsync { get; set; }
+        public Func<string, string, string, int, int, string, Task<bool>>? CustomSendLoadAsync { get; set; }
         public Func<string, string, FakePreviewHostInstance, LoadBehaviorResult> LoadBehavior { get; set; } = (reqId, path, host) =>
         {
             host.EmitLoaded(reqId, path);
@@ -608,12 +838,23 @@ internal static class PreviewHostRecoveryChecks
 
         public Task<bool> EnsureAttachedAsync(string requestId, TimeSpan timeout, CancellationToken cancellationToken)
         {
+            if (CustomEnsureAttachedAsync is not null)
+            {
+                return CustomEnsureAttachedAsync(requestId, timeout, cancellationToken);
+            }
+
             cancellationToken.ThrowIfCancellationRequested();
             return Task.FromResult(AttachResult && IsConnected && !Disposed);
         }
 
-        public Task<bool> SendLoadPreviewAsync(string paneId, string filePath, string clsid, int widthPx, int heightPx, string requestId)
+        public Task<bool> SendLoadPreviewAsync(string paneId, string filePath, string clsid, int widthPx, int heightPx, string requestId, CancellationToken cancellationToken = default)
         {
+            SentLoadRequestIds.Enqueue(requestId);
+            if (CustomSendLoadAsync is not null)
+            {
+                return CustomSendLoadAsync(paneId, filePath, clsid, widthPx, heightPx, requestId);
+            }
+
             if (!IsConnected || Disposed)
             {
                 return Task.FromResult(false);

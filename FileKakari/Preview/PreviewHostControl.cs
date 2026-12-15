@@ -128,6 +128,7 @@ public sealed class PreviewHostControl : HwndHost
             return false;
         }
 
+        var attachSw = System.Diagnostics.Stopwatch.StartNew();
         TaskCompletionSource<bool> tcs;
         bool shouldSendAttachCommand;
         long currentHwnd;
@@ -171,16 +172,33 @@ public sealed class PreviewHostControl : HwndHost
             var pixelHeight = Math.Max(1, (int)Math.Ceiling(ActualHeight * scaleY));
 
             PreviewDiagnostics.Info("PreviewHostControl", $"[req=\"{requestId}\"] explicit attach sent. hwnd=0x{currentHwnd:X} size={pixelWidth}x{pixelHeight} HostPID={_processManager.HostProcessId}");
-            var sent = await _processManager.SendMessageAsync(new AttachCommand
+            using var sendCts = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            sendCts.CancelAfter(timeout);
+
+            bool sent;
+            try
             {
-                RequestId = requestId,
-                ParentHwnd = currentHwnd,
-                PaneId = "active-pane",
-                WidthPx = pixelWidth,
-                HeightPx = pixelHeight,
-                DpiX = scaleX,
-                DpiY = scaleY
-            }).ConfigureAwait(false);
+                sent = await _processManager.SendMessageAsync(new AttachCommand
+                {
+                    RequestId = requestId,
+                    ParentHwnd = currentHwnd,
+                    PaneId = "active-pane",
+                    WidthPx = pixelWidth,
+                    HeightPx = pixelHeight,
+                    DpiX = scaleX,
+                    DpiY = scaleY
+                }, sendCts.Token).WaitAsync(sendCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                PreviewDiagnostics.Error("PreviewHostControl", $"[req=\"{requestId}\"] AttachCommand send timed out after {timeout.TotalMilliseconds:F0}ms. HostPID={_processManager.HostProcessId}");
+                ResetIsAttached("attach-send-timeout");
+                return false;
+            }
 
             if (!sent)
             {
@@ -190,7 +208,14 @@ public sealed class PreviewHostControl : HwndHost
             }
         }
 
-        return await WaitForAttachedAsync(tcs, requestId, timeout, cancellationToken).ConfigureAwait(false);
+        var remainingTimeout = timeout - attachSw.Elapsed;
+        if (remainingTimeout <= TimeSpan.Zero)
+        {
+            PreviewDiagnostics.Error("PreviewHostControl", $"[req=\"{requestId}\"] Attach timeout exhausted before wait. HostPID={_processManager.HostProcessId}");
+            return false;
+        }
+
+        return await WaitForAttachedAsync(tcs, requestId, remainingTimeout, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<bool> WaitForAttachedAsync(
@@ -281,6 +306,7 @@ public sealed class PreviewHostControl : HwndHost
 
     private async Task SendInitialAttachAsync(long childHwndValue, int pixelWidth, int pixelHeight, double scaleX, double scaleY)
     {
+        using var sendCts = new System.Threading.CancellationTokenSource(PreviewHostSessionCoordinator.DefaultAttachTimeout);
         var sent = await _processManager.SendMessageAsync(new AttachCommand
         {
             ParentHwnd = childHwndValue,
@@ -289,7 +315,7 @@ public sealed class PreviewHostControl : HwndHost
             HeightPx = pixelHeight,
             DpiX = scaleX,
             DpiY = scaleY
-        }).ConfigureAwait(false);
+        }, sendCts.Token).ConfigureAwait(false);
 
         if (!sent)
         {

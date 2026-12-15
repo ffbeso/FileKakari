@@ -17,7 +17,7 @@ public interface IPreviewHostInstance
     event Action<string>? Disconnected;
 
     Task<bool> EnsureAttachedAsync(string requestId, TimeSpan timeout, CancellationToken cancellationToken);
-    Task<bool> SendLoadPreviewAsync(string paneId, string filePath, string clsid, int widthPx, int heightPx, string requestId);
+    Task<bool> SendLoadPreviewAsync(string paneId, string filePath, string clsid, int widthPx, int heightPx, string requestId, CancellationToken cancellationToken = default);
     Task<bool> SendUnloadPreviewAsync(string paneId, string requestId);
     Task DisposeAsync();
 }
@@ -200,11 +200,20 @@ public sealed class PreviewHostSessionCoordinator
 
             lastHostPid = host.HostProcessId;
 
-            // 2. Ensure attached
+            // 2. Ensure attached (enforce _attachTimeout even if host implementation hangs)
             bool isAttached;
             try
             {
-                isAttached = await host.EnsureAttachedAsync(effectiveRequestId, _attachTimeout, cancellationToken).ConfigureAwait(false);
+                var attachTask = host.EnsureAttachedAsync(effectiveRequestId, _attachTimeout, cancellationToken);
+                try
+                {
+                    isAttached = await attachTask.WaitAsync(_attachTimeout, cancellationToken).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    ObserveFaultedTask(attachTask);
+                    isAttached = false;
+                }
             }
             catch (OperationCanceledException)
             {
@@ -241,11 +250,12 @@ public sealed class PreviewHostSessionCoordinator
                     lastReason);
             }
 
-            // 3. Register completion watcher BEFORE sending LoadPreview to avoid missing immediate responses/disconnects
+            // 3. Register completion watcher BEFORE GetSizePx/SendLoadPreview to avoid missing immediate responses/disconnects
             var pending = new PendingAttempt(host, request.BaseRequestId, effectiveRequestId, request.Generation, attempt);
             SetActiveAttempt(pending);
 
             using var timeoutCts = new CancellationTokenSource(loadTimeout);
+            using var sendLinkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
             using var cancelReg = cancellationToken.Register(() => pending.TryComplete(AttemptResult.Cancelled("caller-canceled")));
             using var timeoutReg = timeoutCts.Token.Register(() => pending.TryComplete(AttemptResult.HostFault("load-timeout")));
 
@@ -258,18 +268,52 @@ public sealed class PreviewHostSessionCoordinator
                 }
                 else
                 {
-                    var (wPx, hPx) = await request.GetSizePxAsync().ConfigureAwait(false);
-                    var sent = await host.SendLoadPreviewAsync(
-                        request.PaneId,
-                        request.FilePath,
-                        request.Clsid,
-                        Math.Max(1, wPx),
-                        Math.Max(1, hPx),
-                        effectiveRequestId).ConfigureAwait(false);
-
-                    if (!sent)
+                    // Race GetSizePxAsync against pending.Task so cancellation/timeout/superseding exits immediately
+                    // and a late size result can never trigger SendLoadPreviewAsync.
+                    var sizeTask = request.GetSizePxAsync();
+                    var firstCompleted = await Task.WhenAny(sizeTask, pending.Task).ConfigureAwait(false);
+                    if (!ReferenceEquals(firstCompleted, sizeTask))
                     {
-                        pending.TryComplete(AttemptResult.HostFault("send-failed"));
+                        ObserveFaultedTask(sizeTask);
+                    }
+                    else
+                    {
+                        var (wPx, hPx) = await sizeTask.ConfigureAwait(false);
+
+                        // Re-verify all validity invariants AFTER async GetSizePxAsync completes and BEFORE sending LoadPreview.
+                        if (_disposed
+                            || cancellationToken.IsCancellationRequested
+                            || !request.IsStillValid()
+                            || pending.Task.IsCompleted
+                            || !IsCurrentActiveAttempt(pending))
+                        {
+                            pending.TryComplete(AttemptResult.Cancelled("stale-after-get-size"));
+                        }
+                        else if (!ReferenceEquals(Volatile.Read(ref _currentHost), host) || !host.IsConnected)
+                        {
+                            pending.TryComplete(AttemptResult.HostFault("host-changed-or-disconnected-after-get-size"));
+                        }
+                        else
+                        {
+                            // Race SendLoadPreviewAsync against pending.Task so a hung IPC send still honors loadTimeout.
+                            var sendTask = SendLoadGuardedAsync(
+                                host,
+                                request,
+                                Math.Max(1, wPx),
+                                Math.Max(1, hPx),
+                                effectiveRequestId,
+                                sendLinkedCts.Token,
+                                pending);
+                            var sendOrPending = await Task.WhenAny(sendTask, pending.Task).ConfigureAwait(false);
+                            if (!ReferenceEquals(sendOrPending, sendTask))
+                            {
+                                ObserveFaultedTask(sendTask);
+                            }
+                            else
+                            {
+                                await sendTask.ConfigureAwait(false);
+                            }
+                        }
                     }
                 }
 
@@ -551,6 +595,67 @@ public sealed class PreviewHostSessionCoordinator
         }
 
         previous?.TryComplete(AttemptResult.Cancelled("replaced-by-newer-attempt"));
+    }
+
+    private bool IsCurrentActiveAttempt(PendingAttempt pending)
+    {
+        lock (_attemptLock)
+        {
+            return ReferenceEquals(_activeAttempt, pending);
+        }
+    }
+
+    private static async Task SendLoadGuardedAsync(
+        IPreviewHostInstance host,
+        PreviewHostLoadRequest request,
+        int widthPx,
+        int heightPx,
+        string effectiveRequestId,
+        CancellationToken sendCancellationToken,
+        PendingAttempt pending)
+    {
+        try
+        {
+            var sent = await host.SendLoadPreviewAsync(
+                request.PaneId,
+                request.FilePath,
+                request.Clsid,
+                widthPx,
+                heightPx,
+                effectiveRequestId,
+                sendCancellationToken).ConfigureAwait(false);
+
+            if (!sent)
+            {
+                pending.TryComplete(AttemptResult.HostFault("send-failed"));
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Caller cancellation or loadTimeout already completes pending via registered callbacks.
+        }
+        catch (Exception ex)
+        {
+            PreviewDiagnostics.Error(
+                "PreviewHost",
+                $"[Coordinator] SendLoadPreviewAsync exception req=\"{effectiveRequestId}\" hostPid={host.HostProcessId} msg=\"{ex.Message}\"");
+            pending.TryComplete(AttemptResult.HostFault($"send-exception:{ex.GetType().Name}"));
+        }
+    }
+
+    private static void ObserveFaultedTask(Task task)
+    {
+        if (task.IsCompleted)
+        {
+            _ = task.Exception;
+            return;
+        }
+
+        _ = task.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private void ClearActiveAttempt(PendingAttempt pending)

@@ -70,7 +70,7 @@ public sealed class PreviewHostProcessManager : IDisposable
     public event Action<string>? OnDisconnected;
     public event Action? OnExited;
 
-    public async Task<bool> LoadPreviewAsync(string paneId, string filePath, string clsid, int widthPx, int heightPx, string requestId = "")
+    public async Task<bool> LoadPreviewAsync(string paneId, string filePath, string clsid, int widthPx, int heightPx, string requestId = "", CancellationToken cancellationToken = default)
     {
         var cmd = new LoadPreviewCommand
         {
@@ -81,17 +81,17 @@ public sealed class PreviewHostProcessManager : IDisposable
             WidthPx = widthPx,
             HeightPx = heightPx
         };
-        return await SendMessageAsync(cmd).ConfigureAwait(false);
+        return await SendMessageAsync(cmd, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<bool> UnloadPreviewAsync(string paneId, string requestId = "")
+    public async Task<bool> UnloadPreviewAsync(string paneId, string requestId = "", CancellationToken cancellationToken = default)
     {
         var cmd = new UnloadPreviewCommand
         {
             RequestId = string.IsNullOrEmpty(requestId) ? Guid.NewGuid().ToString("N") : requestId,
             PaneId = paneId
         };
-        return await SendMessageAsync(cmd).ConfigureAwait(false);
+        return await SendMessageAsync(cmd, cancellationToken).ConfigureAwait(false);
     }
 
 
@@ -187,17 +187,35 @@ public sealed class PreviewHostProcessManager : IDisposable
             _reader = new StreamReader(_pipeClient, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 1024, leaveOpen: true);
             _writer = new StreamWriter(_pipeClient, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), bufferSize: 1024, leaveOpen: true);
 
-            // Send Initialize Command
+            // Send Initialize Command with explicit timeout bound
             var initCmd = new InitializeCommand
             {
                 ParentProcessId = currentPid,
                 SessionToken = _sessionToken
             };
-            if (!await SendMessageAsync(initCmd).ConfigureAwait(false))
+            using (var initCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, cancellationToken))
             {
-                PreviewDiagnostics.Error("PreviewHost", $"Failed to send Initialize command. HostPID={HostProcessId}");
-                Dispose();
-                return false;
+                initCts.CancelAfter(effectiveReadyTimeout);
+                bool initSent;
+                try
+                {
+                    initSent = await SendMessageAsync(initCmd, initCts.Token)
+                        .WaitAsync(initCts.Token)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && !_cts.IsCancellationRequested)
+                {
+                    PreviewDiagnostics.Error("PreviewHost", $"Initialize send timed out after {effectiveReadyTimeout.TotalMilliseconds:F0}ms. HostPID={HostProcessId}");
+                    Dispose();
+                    return false;
+                }
+
+                if (!initSent)
+                {
+                    PreviewDiagnostics.Error("PreviewHost", $"Failed to send Initialize command. HostPID={HostProcessId}");
+                    Dispose();
+                    return false;
+                }
             }
 
             // Wait for Ready event with explicit timeout
@@ -251,7 +269,7 @@ public sealed class PreviewHostProcessManager : IDisposable
         }
     }
 
-    public async Task<bool> SendMessageAsync<T>(T message) where T : IpcMessageBase
+    public async Task<bool> SendMessageAsync<T>(T message, CancellationToken cancellationToken = default) where T : IpcMessageBase
     {
         if (_writer is null || !IsConnected)
         {
@@ -259,14 +277,22 @@ public sealed class PreviewHostProcessManager : IDisposable
             return false;
         }
 
+        if (cancellationToken.IsCancellationRequested)
+        {
+            PreviewDiagnostics.Info("PreviewHost", $"[IPC Send CANCELED] req=\"{message.RequestId}\" msgType={message.Type} stage=before-lock hostPid={HostProcessId}");
+            return false;
+        }
+
         var reqId = message.RequestId;
         var json = JsonSerializer.Serialize(message);
         PreviewDiagnostics.Info("PreviewHost", $"[IPC Send START] req=\"{reqId}\" msgType={message.Type} hostPid={HostProcessId} pipeConnected={_pipeClient?.IsConnected}");
 
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, cancellationToken);
         var lockAcquired = false;
+        var writeStarted = false;
         try
         {
-            await _sendLock.WaitAsync(_cts.Token).ConfigureAwait(false);
+            await _sendLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
             lockAcquired = true;
 
             if (_writer is null || !IsConnected)
@@ -275,14 +301,19 @@ public sealed class PreviewHostProcessManager : IDisposable
                 return false;
             }
 
-            await _writer.WriteLineAsync(json.AsMemory(), _cts.Token).ConfigureAwait(false);
-            await _writer.FlushAsync(_cts.Token).ConfigureAwait(false);
+            writeStarted = true;
+            await _writer.WriteLineAsync(json.AsMemory(), linkedCts.Token).ConfigureAwait(false);
+            await _writer.FlushAsync(linkedCts.Token).ConfigureAwait(false);
             PreviewDiagnostics.Info("PreviewHost", $"[IPC Send COMPLETE] req=\"{reqId}\" msgType={message.Type} hostPid={HostProcessId}");
             return true;
         }
         catch (OperationCanceledException)
         {
-            PreviewDiagnostics.Info("PreviewHost", $"[IPC Send CANCELED] req=\"{reqId}\" msgType={message.Type} hostPid={HostProcessId}");
+            PreviewDiagnostics.Info("PreviewHost", $"[IPC Send CANCELED] req=\"{reqId}\" msgType={message.Type} writeStarted={writeStarted} hostPid={HostProcessId}");
+            if (writeStarted && !_cts.IsCancellationRequested && cancellationToken.IsCancellationRequested)
+            {
+                NotifyDisconnected("send-canceled-during-write");
+            }
             return false;
         }
         catch (Exception ex)

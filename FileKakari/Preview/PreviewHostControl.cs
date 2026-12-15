@@ -9,24 +9,34 @@ namespace FileKakari.Preview;
 public sealed class PreviewHostControl : HwndHost
 {
     private readonly PreviewHostProcessManager _processManager;
+    private readonly bool _ownsProcessManager;
+    private readonly object _attachLock = new();
     private IntPtr _containerHwnd = IntPtr.Zero;
     private long _currentChildHwndValue;
     private TaskCompletionSource<bool>? _attachTcs;
+    private bool _attachCommandSentForCurrentHwnd;
 
     public PreviewHostProcessManager ProcessManager => _processManager;
     public bool IsAttached { get; private set; }
 
 
-    public PreviewHostControl(PreviewHostProcessManager processManager)
+    public PreviewHostControl(PreviewHostProcessManager processManager, bool ownsProcessManager = false)
     {
         _processManager = processManager ?? throw new ArgumentNullException(nameof(processManager));
+        _ownsProcessManager = ownsProcessManager;
         _processManager.OnAttached += ProcessManager_OnAttached;
         _processManager.OnExited += ProcessManager_OnExited;
+        _processManager.OnDisconnected += ProcessManager_OnDisconnected;
         IsVisibleChanged += PreviewHostControl_IsVisibleChanged;
     }
 
     private void PreviewHostControl_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
+        if (_isDisposed || !_processManager.IsConnected)
+        {
+            return;
+        }
+
         if ((bool)e.NewValue)
         {
             _ = _processManager.SendMessageAsync(new ShowCommand { PaneId = "active-pane" });
@@ -47,18 +57,27 @@ public sealed class PreviewHostControl : HwndHost
         }
         if (_isDisposed) return;
 
-        if (evt.ParentHwnd == _currentChildHwndValue && evt.ChildHwnd != 0)
+        TaskCompletionSource<bool>? tcsToComplete = null;
+        lock (_attachLock)
         {
-            IsAttached = true;
-            PreviewDiagnostics.Info("PreviewHostControl", $"AttachedEvent accepted. parentHwnd=0x{evt.ParentHwnd:X} childHwnd=0x{evt.ChildHwnd:X}");
-            _attachTcs?.TrySetResult(true);
+            if (evt.ParentHwnd == _currentChildHwndValue && evt.ChildHwnd != 0)
+            {
+                IsAttached = true;
+                tcsToComplete = _attachTcs;
+            }
+        }
+
+        if (tcsToComplete is not null || (IsAttached && evt.ParentHwnd == _currentChildHwndValue && evt.ChildHwnd != 0))
+        {
+            PreviewDiagnostics.Info("PreviewHostControl", $"AttachedEvent accepted. parentHwnd=0x{evt.ParentHwnd:X} childHwnd=0x{evt.ChildHwnd:X} HostPID={_processManager.HostProcessId}");
+            tcsToComplete?.TrySetResult(true);
             _ = RequestResizeAsync(isCorrection: true);
         }
         else
         {
             PreviewDiagnostics.Info("PreviewHostControl", $"AttachedEvent rejected (mismatch). evt.ParentHwnd=0x{evt.ParentHwnd:X} current=0x{_currentChildHwndValue:X}");
         }
-        Dispatcher.Invoke(InvalidateMeasure);
+        InvalidateMeasure();
     }
 
     private void ProcessManager_OnExited()
@@ -66,122 +85,142 @@ public sealed class PreviewHostControl : HwndHost
         ResetIsAttached("ProcessManager_OnExited");
     }
 
+    private void ProcessManager_OnDisconnected(string reason)
+    {
+        ResetIsAttached($"ProcessManager_OnDisconnected:{reason}");
+    }
+
     public void ResetIsAttached(string reason)
     {
-        if (IsAttached || _currentChildHwndValue != 0 || _pendingAttachTask is not null)
+        TaskCompletionSource<bool>? previousTcs;
+        bool shouldLog;
+        bool previousIsAttached;
+        long currentHwnd;
+        lock (_attachLock)
         {
-            PreviewDiagnostics.Info("PreviewHostControl", $"IsAttached reset reason=\"{reason}\" previousIsAttached={IsAttached} currentHwnd=0x{_currentChildHwndValue:X}");
+            shouldLog = IsAttached || _currentChildHwndValue != 0 || _attachTcs is not null;
+            previousIsAttached = IsAttached;
+            currentHwnd = _currentChildHwndValue;
+            IsAttached = false;
+            _attachCommandSentForCurrentHwnd = false;
+            _lastSentWidthPx = -1;
+            _lastSentHeightPx = -1;
+            previousTcs = _attachTcs;
+            _attachTcs = null;
         }
-        IsAttached = false;
-        _lastSentWidthPx = -1;
-        _lastSentHeightPx = -1;
-        _pendingAttachTask = null;
-        if (_attachTcs is not null && !_attachTcs.Task.IsCompleted)
+
+        if (shouldLog)
         {
-            _attachTcs.TrySetResult(false);
+            PreviewDiagnostics.Info("PreviewHostControl", $"IsAttached reset reason=\"{reason}\" previousIsAttached={previousIsAttached} currentHwnd=0x{currentHwnd:X} HostPID={_processManager.HostProcessId}");
         }
-        _attachTcs = null;
+
+        if (previousTcs is not null && !previousTcs.Task.IsCompleted)
+        {
+            previousTcs.TrySetResult(false);
+        }
     }
 
-    private Task<bool>? _pendingAttachTask;
-
-    public Task<bool> EnsureAttachedAsync(string requestId, TimeSpan timeout, System.Threading.CancellationToken cancellationToken)
+    public async Task<bool> EnsureAttachedAsync(string requestId, TimeSpan timeout, System.Threading.CancellationToken cancellationToken)
     {
-        if (IsAttached && _currentChildHwndValue != 0)
+        if (_isDisposed || !_processManager.IsConnected)
         {
-            PreviewDiagnostics.Info("PreviewHostControl", $"[req=\"{requestId}\"] existing attach reused. hwnd=0x{_currentChildHwndValue:X} IsAttached={IsAttached} HostPID={_processManager.HostProcessId} IsConnected={_processManager.IsConnected}");
-            return Task.FromResult(true);
+            PreviewDiagnostics.Error("PreviewHostControl", $"[req=\"{requestId}\"] EnsureAttached aborted: disposed={_isDisposed} isConnected={_processManager.IsConnected} HostPID={_processManager.HostProcessId}");
+            return false;
         }
 
-        lock (this)
+        TaskCompletionSource<bool> tcs;
+        bool shouldSendAttachCommand;
+        long currentHwnd;
+        lock (_attachLock)
         {
-            if (_pendingAttachTask is not null && !_pendingAttachTask.IsCompleted)
+            if (IsAttached && _currentChildHwndValue != 0)
             {
-                PreviewDiagnostics.Info("PreviewHostControl", $"[req=\"{requestId}\"] attach task deduplicated.");
-                return _pendingAttachTask;
+                PreviewDiagnostics.Info("PreviewHostControl", $"[req=\"{requestId}\"] existing attach reused. hwnd=0x{_currentChildHwndValue:X} IsAttached={IsAttached} HostPID={_processManager.HostProcessId} IsConnected={_processManager.IsConnected}");
+                return true;
             }
 
-            _pendingAttachTask = ExecuteEnsureAttachedInternalAsync(requestId, timeout, cancellationToken);
-            return _pendingAttachTask;
-        }
-    }
+            if (_attachTcs is null || _attachTcs.Task.IsCompleted)
+            {
+                _attachTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _attachCommandSentForCurrentHwnd = false;
+            }
 
-    private async Task<bool> ExecuteEnsureAttachedInternalAsync(string requestId, TimeSpan timeout, System.Threading.CancellationToken cancellationToken)
-    {
-        PreviewDiagnostics.Info("PreviewHostControl", $"[req=\"{requestId}\"] EnsureAttached start. IsAttached={IsAttached} currentHwnd=0x{_currentChildHwndValue:X} HostPID={_processManager.HostProcessId} IsConnected={_processManager.IsConnected}");
-
-        if (IsAttached && _currentChildHwndValue != 0)
-        {
-            return true;
-        }
-
-        _attachTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        double scaleX = 1.0;
-        double scaleY = 1.0;
-        var source = PresentationSource.FromVisual(this);
-        if (source?.CompositionTarget is not null)
-        {
-            scaleX = source.CompositionTarget.TransformToDevice.M11;
-            scaleY = source.CompositionTarget.TransformToDevice.M22;
+            tcs = _attachTcs;
+            currentHwnd = _currentChildHwndValue;
+            shouldSendAttachCommand = currentHwnd != 0 && !_attachCommandSentForCurrentHwnd;
+            if (shouldSendAttachCommand)
+            {
+                _attachCommandSentForCurrentHwnd = true;
+            }
         }
 
-        // If container HWND already exists, send AttachCommand explicitly
-        if (_currentChildHwndValue != 0)
+        PreviewDiagnostics.Info("PreviewHostControl", $"[req=\"{requestId}\"] EnsureAttached start. IsAttached={IsAttached} currentHwnd=0x{currentHwnd:X} shouldSend={shouldSendAttachCommand} HostPID={_processManager.HostProcessId} IsConnected={_processManager.IsConnected}");
+
+        if (shouldSendAttachCommand)
         {
+            double scaleX = 1.0;
+            double scaleY = 1.0;
+            var source = PresentationSource.FromVisual(this);
+            if (source?.CompositionTarget is not null)
+            {
+                scaleX = source.CompositionTarget.TransformToDevice.M11;
+                scaleY = source.CompositionTarget.TransformToDevice.M22;
+            }
+
             var pixelWidth = Math.Max(1, (int)Math.Ceiling(ActualWidth * scaleX));
             var pixelHeight = Math.Max(1, (int)Math.Ceiling(ActualHeight * scaleY));
 
-            PreviewDiagnostics.Info("PreviewHostControl", $"[req=\"{requestId}\"] explicit attach sent. hwnd=0x{_currentChildHwndValue:X} size={pixelWidth}x{pixelHeight} HostPID={_processManager.HostProcessId}");
-            await _processManager.SendMessageAsync(new AttachCommand
+            PreviewDiagnostics.Info("PreviewHostControl", $"[req=\"{requestId}\"] explicit attach sent. hwnd=0x{currentHwnd:X} size={pixelWidth}x{pixelHeight} HostPID={_processManager.HostProcessId}");
+            var sent = await _processManager.SendMessageAsync(new AttachCommand
             {
                 RequestId = requestId,
-                ParentHwnd = _currentChildHwndValue,
+                ParentHwnd = currentHwnd,
                 PaneId = "active-pane",
                 WidthPx = pixelWidth,
                 HeightPx = pixelHeight,
                 DpiX = scaleX,
                 DpiY = scaleY
             }).ConfigureAwait(false);
+
+            if (!sent)
+            {
+                PreviewDiagnostics.Error("PreviewHostControl", $"[req=\"{requestId}\"] AttachCommand send failed. HostPID={_processManager.HostProcessId}");
+                ResetIsAttached("attach-send-failed");
+                return false;
+            }
         }
 
-        return await WaitForAttachedAsync(requestId, timeout, cancellationToken).ConfigureAwait(false);
+        return await WaitForAttachedAsync(tcs, requestId, timeout, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<bool> WaitForAttachedAsync(string requestId, TimeSpan timeout, System.Threading.CancellationToken cancellationToken)
+    private async Task<bool> WaitForAttachedAsync(
+        TaskCompletionSource<bool> tcs,
+        string requestId,
+        TimeSpan timeout,
+        System.Threading.CancellationToken cancellationToken)
     {
-        if (IsAttached)
+        if (IsAttached && _currentChildHwndValue != 0)
         {
             return true;
         }
 
-        var tcs = _attachTcs;
-        if (tcs is null)
-        {
-            return false;
-        }
-
-        using var timeoutCts = new System.Threading.CancellationTokenSource(timeout);
-        using var linkedCts = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
-
         try
         {
-            using (linkedCts.Token.Register(() => tcs.TrySetCanceled()))
+            // Use WaitAsync so one caller's timeout/cancellation never cancels a shared attach TCS.
+            var res = await tcs.Task.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+            if (res)
             {
-                var res = await tcs.Task.ConfigureAwait(false);
-                if (res)
-                {
-                    PreviewDiagnostics.Info("PreviewHostControl", $"[req=\"{requestId}\"] Attach completed successfully.");
-                }
-                return res;
+                PreviewDiagnostics.Info("PreviewHostControl", $"[req=\"{requestId}\"] Attach completed successfully. HostPID={_processManager.HostProcessId}");
             }
+            return res;
+        }
+        catch (TimeoutException)
+        {
+            PreviewDiagnostics.Error("PreviewHostControl", $"[req=\"{requestId}\"] Attach timeout after {timeout.TotalMilliseconds:F0}ms. HostPID={_processManager.HostProcessId}");
+            return false;
         }
         catch (OperationCanceledException)
         {
-            if (timeoutCts.IsCancellationRequested)
-            {
-                PreviewDiagnostics.Error("PreviewHostControl", $"[req=\"{requestId}\"] Attach timeout.");
-            }
             return false;
         }
     }
@@ -189,8 +228,6 @@ public sealed class PreviewHostControl : HwndHost
     protected override HandleRef BuildWindowCore(HandleRef hwndParent)
     {
         _containerHwnd = hwndParent.Handle;
-        IsAttached = false;
-        _attachTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         double scaleX = 1.0;
         double scaleY = 1.0;
@@ -221,28 +258,56 @@ public sealed class PreviewHostControl : HwndHost
 
         if (hwndChild != IntPtr.Zero)
         {
-            _currentChildHwndValue = hwndChild.ToInt64();
-            PreviewDiagnostics.Info("PreviewHostControl", $"BuildWindowCore created container HWND=0x{_currentChildHwndValue:X}");
-            // Send Attach IPC to PreviewHost with container HWND and Physical Pixels
-            _ = _processManager.SendMessageAsync(new AttachCommand
+            long childHwndValue;
+            lock (_attachLock)
             {
-                ParentHwnd = _currentChildHwndValue,
-                PaneId = "active-pane",
-                WidthPx = pixelWidth,
-                HeightPx = pixelHeight,
-                DpiX = scaleX,
-                DpiY = scaleY
-            });
+                IsAttached = false;
+                _currentChildHwndValue = hwndChild.ToInt64();
+                childHwndValue = _currentChildHwndValue;
+                if (_attachTcs is null || _attachTcs.Task.IsCompleted)
+                {
+                    _attachTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                }
+                _attachCommandSentForCurrentHwnd = true;
+            }
+
+            PreviewDiagnostics.Info("PreviewHostControl", $"BuildWindowCore created container HWND=0x{childHwndValue:X} HostPID={_processManager.HostProcessId}");
+            // Send Attach IPC to PreviewHost with container HWND and Physical Pixels
+            _ = SendInitialAttachAsync(childHwndValue, pixelWidth, pixelHeight, scaleX, scaleY);
         }
 
         return new HandleRef(this, hwndChild);
     }
 
+    private async Task SendInitialAttachAsync(long childHwndValue, int pixelWidth, int pixelHeight, double scaleX, double scaleY)
+    {
+        var sent = await _processManager.SendMessageAsync(new AttachCommand
+        {
+            ParentHwnd = childHwndValue,
+            PaneId = "active-pane",
+            WidthPx = pixelWidth,
+            HeightPx = pixelHeight,
+            DpiX = scaleX,
+            DpiY = scaleY
+        }).ConfigureAwait(false);
+
+        if (!sent)
+        {
+            ResetIsAttached("initial-attach-send-failed");
+        }
+    }
+
     protected override void DestroyWindowCore(HandleRef hwnd)
     {
         ResetIsAttached("DestroyWindowCore");
-        _currentChildHwndValue = 0;
-        _ = _processManager.SendMessageAsync(new HideCommand { PaneId = "active-pane" });
+        lock (_attachLock)
+        {
+            _currentChildHwndValue = 0;
+        }
+        if (_processManager.IsConnected)
+        {
+            _ = _processManager.SendMessageAsync(new HideCommand { PaneId = "active-pane" });
+        }
         if (hwnd.Handle != IntPtr.Zero)
         {
             DestroyWindow(hwnd.Handle);
@@ -391,10 +456,15 @@ public sealed class PreviewHostControl : HwndHost
         {
             _isDisposed = true;
             _resizePending = false;
+            ResetIsAttached("Dispose");
             IsVisibleChanged -= PreviewHostControl_IsVisibleChanged;
             _processManager.OnAttached -= ProcessManager_OnAttached;
             _processManager.OnExited -= ProcessManager_OnExited;
-            _processManager.Dispose();
+            _processManager.OnDisconnected -= ProcessManager_OnDisconnected;
+            if (_ownsProcessManager)
+            {
+                _processManager.Dispose();
+            }
         }
         base.Dispose(disposing);
     }

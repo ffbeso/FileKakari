@@ -92,7 +92,10 @@ public partial class MainWindow
 
     private PreviewHostProcessManager? _previewHostProcessManager;
     private PreviewHostControl? _previewHostControl;
+    private PreviewHostSessionCoordinator? _previewHostCoordinator;
     private string _activePreviewHostPaneId = "primary";
+    private string _activePreviewSelectionSignature = "";
+    private int _isPreviewPaneVisibleForHost;
 
 
     private bool IsPreviewPaneEnabledByUser => _settingsService.Settings.IsPreviewPaneVisible == true;
@@ -232,6 +235,7 @@ public partial class MainWindow
     private void SetPreviewPaneVisibleByUser(bool isVisible)
     {
         _settingsService.Settings.IsPreviewPaneVisible = isVisible;
+        Volatile.Write(ref _isPreviewPaneVisibleForHost, isVisible ? 1 : 0);
         if (!isVisible)
         {
             if (_isPreviewMaximized)
@@ -258,10 +262,12 @@ public partial class MainWindow
     {
         if (!IsPreviewPaneEnabledByUser)
         {
+            Volatile.Write(ref _isPreviewPaneVisibleForHost, 0);
             ApplyPreviewPanePlacement(isVisible: false);
             return;
         }
 
+        Volatile.Write(ref _isPreviewPaneVisibleForHost, 1);
         PreviewPane.Visibility = Visibility.Visible;
         PreviewGridSplitter.Visibility = Visibility.Visible;
         ApplyPreviewPanePlacement(isVisible: true);
@@ -276,6 +282,8 @@ public partial class MainWindow
 
         _previewPaneWasVisibleBeforeSettings = IsPreviewPaneActuallyVisible;
         _isPreviewPaneTemporarilySuppressedForSettings = true;
+        Volatile.Write(ref _isPreviewPaneVisibleForHost, 0);
+        _previewHostCoordinator?.CancelActiveAttempt("settings-page-opened");
         if (!_previewPaneWasVisibleBeforeSettings)
         {
             PerfLog.Write("[MainWindow.Preview] Settings page opened with preview pane already hidden");
@@ -310,6 +318,7 @@ public partial class MainWindow
             return;
         }
 
+        Volatile.Write(ref _isPreviewPaneVisibleForHost, 1);
         PreviewShellHostContainer.Visibility = Visibility.Collapsed;
         PreviewPane.Visibility = Visibility.Visible;
         PreviewGridSplitter.Visibility = _isPreviewMaximized
@@ -1093,9 +1102,14 @@ public partial class MainWindow
 
         var generation = Interlocked.Increment(ref _previewGeneration);
         var requestId = CreatePreviewRequestId(generation);
-        _activePreviewRequestId = requestId;
+        Volatile.Write(ref _activePreviewRequestId, requestId);
+        Volatile.Write(ref _isPreviewPaneVisibleForHost, IsPreviewPaneActuallyVisible ? 1 : 0);
         _previewOwnerSessionId = _activeWorkspaceSession?.Id;
         var selectedPath = selectedEntries.Count == 1 ? selectedEntries[0].FullPath : "";
+        var activePaneForSignature = GetActiveFolderPane();
+        var selectionSignature = $"{_previewOwnerSessionId ?? ""}|{activePaneForSignature?.Id ?? ""}|{activePaneForSignature?.ActiveTabState?.Id ?? ""}|{selectedPath}";
+        Volatile.Write(ref _activePreviewSelectionSignature, selectionSignature);
+        _previewHostCoordinator?.CancelActiveAttempt("superseded-by-schedule");
         PreviewDiagnostics.LogTiming("Preview request accepted", requestId, generation, selectedPath);
         PreviewDiagnostics.Info(
             "Preview",
@@ -1459,170 +1473,235 @@ public partial class MainWindow
         PreviewUnsupportedCard.Visibility = Visibility.Visible;
     }
 
-    private async Task<PreviewHostProcessManager?> EnsurePreviewHostProcessManagerAsync()
+    private PreviewHostSessionCoordinator EnsurePreviewHostCoordinator()
     {
-        if (_previewHostProcessManager is not null)
+        _previewHostCoordinator ??= new PreviewHostSessionCoordinator(new WpfPreviewHostFactory(this));
+        return _previewHostCoordinator;
+    }
+
+    private sealed class WpfPreviewHostFactory : IPreviewHostFactory
+    {
+        private readonly MainWindow _owner;
+
+        public WpfPreviewHostFactory(MainWindow owner)
         {
-            if (_previewHostProcessManager.IsConnected)
+            _owner = owner;
+        }
+
+        public async Task<IPreviewHostInstance?> CreateAndStartAsync(CancellationToken cancellationToken)
+        {
+            var manager = new PreviewHostProcessManager();
+            var started = await manager.StartAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (!started || cancellationToken.IsCancellationRequested)
             {
-                PreviewDiagnostics.Info(
-                    "PreviewHost",
-                    $"Manager reused. HostPID={_previewHostProcessManager.HostProcessId} IsConnected=True");
-                return _previewHostProcessManager;
+                manager.Dispose();
+                return null;
             }
 
-            PreviewDiagnostics.Info(
-                "PreviewHost",
-                $"[Manager Recovery] old manager unhealthy (HostPID={_previewHostProcessManager.HostProcessId} IsConnected=False). Starting recovery...");
-
-            // 1. event detach
-            PreviewDiagnostics.Info("PreviewHost", "[Manager Recovery] event detach");
-            _previewHostProcessManager.OnPreviewLoaded -= OnPreviewHostPreviewLoaded;
-            _previewHostProcessManager.OnPreviewFailed -= OnPreviewHostPreviewFailed;
-
-            // 2. control reset
-            PreviewDiagnostics.Info("PreviewHost", "[Manager Recovery] control reset");
-            if (_previewHostControl is not null)
-            {
-                _previewHostControl.ResetIsAttached("manager-unhealthy");
-                _previewHostControl = null;
-                PreviewShellHostContainer.Child = null;
-            }
-
-            // 3. old manager dispose
-            PreviewDiagnostics.Info("PreviewHost", "[Manager Recovery] old manager dispose");
             try
             {
-                _previewHostProcessManager.Dispose();
+                return await _owner.Dispatcher.InvokeAsync(() =>
+                {
+                    if (cancellationToken.IsCancellationRequested || _owner._isClosingForSave)
+                    {
+                        manager.Dispose();
+                        return null;
+                    }
+
+                    var control = new PreviewHostControl(manager, ownsProcessManager: false);
+                    _owner._previewHostProcessManager = manager;
+                    _owner._previewHostControl = control;
+                    _owner.PreviewShellHostContainer.Child = control;
+                    _owner.ApplyShellPreviewHostBackground();
+                    _owner.PreviewShellHostContainer.Visibility = Visibility.Visible;
+                    return (IPreviewHostInstance?)new WpfPreviewHostInstance(_owner, manager, control);
+                });
+            }
+            catch (TaskCanceledException)
+            {
+                manager.Dispose();
+                return null;
+            }
+        }
+    }
+
+    private sealed class WpfPreviewHostInstance : IPreviewHostInstance
+    {
+        private readonly MainWindow _owner;
+        private readonly PreviewHostProcessManager _manager;
+        private readonly PreviewHostControl _control;
+        private int _disposed;
+
+        public WpfPreviewHostInstance(MainWindow owner, PreviewHostProcessManager manager, PreviewHostControl control)
+        {
+            _owner = owner;
+            _manager = manager;
+            _control = control;
+            _manager.OnPreviewLoaded += HandlePreviewLoaded;
+            _manager.OnPreviewFailed += HandlePreviewFailed;
+            _manager.OnDisconnected += HandleDisconnected;
+        }
+
+        public PreviewHostControl Control => _control;
+        public int HostProcessId => _manager.HostProcessId;
+        public bool IsConnected => Volatile.Read(ref _disposed) == 0 && _manager.IsConnected;
+
+        public event Action<PreviewLoadedEvent>? PreviewLoaded;
+        public event Action<PreviewFailedEvent>? PreviewFailed;
+        public event Action<string>? Disconnected;
+
+        private void HandlePreviewLoaded(PreviewLoadedEvent evt) => PreviewLoaded?.Invoke(evt);
+        private void HandlePreviewFailed(PreviewFailedEvent evt) => PreviewFailed?.Invoke(evt);
+        private void HandleDisconnected(string reason) => Disconnected?.Invoke(reason);
+
+        public async Task<bool> EnsureAttachedAsync(string requestId, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || !_manager.IsConnected)
+            {
+                return false;
+            }
+
+            Task<bool> attachTask;
+            try
+            {
+                attachTask = await _owner.Dispatcher.InvokeAsync(() =>
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || !_manager.IsConnected)
+                    {
+                        return Task.FromResult(false);
+                    }
+
+                    if (!ReferenceEquals(_owner.PreviewShellHostContainer.Child, _control))
+                    {
+                        _owner.PreviewShellHostContainer.Child = _control;
+                    }
+                    _owner.ApplyShellPreviewHostBackground();
+                    _owner.PreviewShellHostContainer.Visibility = Visibility.Visible;
+
+                    PreviewDiagnostics.Info(
+                        "PreviewHost",
+                        $"Request state BEFORE attach requestId=\"{requestId}\" HostPID={_manager.HostProcessId} PipeIsConnected={_manager.IsConnected} IsAttached={_control.IsAttached} ChildHwnd=0x{_manager.ChildHwnd:X}");
+                    return _control.EnsureAttachedAsync(requestId, timeout, cancellationToken);
+                });
+            }
+            catch (TaskCanceledException)
+            {
+                return false;
+            }
+
+            var isAttached = await attachTask.ConfigureAwait(false);
+            PreviewDiagnostics.Info(
+                "PreviewHost",
+                $"Request state AFTER attach requestId=\"{requestId}\" isAttached={isAttached} HostPID={_manager.HostProcessId} PipeIsConnected={_manager.IsConnected} IsAttached={_control.IsAttached} ChildHwnd=0x{_manager.ChildHwnd:X}");
+            return isAttached;
+        }
+
+        public Task<bool> SendLoadPreviewAsync(string paneId, string filePath, string clsid, int widthPx, int heightPx, string requestId)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return Task.FromResult(false);
+            }
+
+            return _manager.LoadPreviewAsync(paneId, filePath, clsid, widthPx, heightPx, requestId);
+        }
+
+        public Task<bool> SendUnloadPreviewAsync(string paneId, string requestId)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return Task.FromResult(false);
+            }
+
+            return _manager.UnloadPreviewAsync(paneId, requestId);
+        }
+
+        public async Task DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            _manager.OnPreviewLoaded -= HandlePreviewLoaded;
+            _manager.OnPreviewFailed -= HandlePreviewFailed;
+            _manager.OnDisconnected -= HandleDisconnected;
+
+            try
+            {
+                if (_owner.Dispatcher.CheckAccess())
+                {
+                    DisposeUiControlOnUiThread();
+                }
+                else if (!_owner.Dispatcher.HasShutdownStarted)
+                {
+                    await _owner.Dispatcher.InvokeAsync(DisposeUiControlOnUiThread);
+                }
+            }
+            catch (TaskCanceledException)
+            {
+            }
+
+            // Dispose runs process shutdown/termination in the background without blocking the UI thread.
+            _manager.Dispose();
+        }
+
+        private void DisposeUiControlOnUiThread()
+        {
+            if (ReferenceEquals(_owner.PreviewShellHostContainer.Child, _control))
+            {
+                _owner.PreviewShellHostContainer.Child = null;
+            }
+
+            if (ReferenceEquals(_owner._previewHostControl, _control))
+            {
+                _owner._previewHostControl = null;
+            }
+
+            if (ReferenceEquals(_owner._previewHostProcessManager, _manager))
+            {
+                _owner._previewHostProcessManager = null;
+            }
+
+            try
+            {
+                _control.Dispose();
             }
             catch (Exception ex)
             {
-                PreviewDiagnostics.Error("PreviewHost", $"[Manager Recovery] Exception during old manager dispose: {ex.Message}");
-            }
-            finally
-            {
-                _previewHostProcessManager = null;
+                PreviewDiagnostics.Error("PreviewHost", $"PreviewHostControl dispose failed HostPID={_manager.HostProcessId} msg=\"{ex.Message}\"");
             }
         }
-
-        // 4. new manager create
-        PreviewDiagnostics.Info("PreviewHost", "[Manager Recovery] new manager create");
-        var manager = new PreviewHostProcessManager();
-        manager.OnPreviewLoaded += OnPreviewHostPreviewLoaded;
-        manager.OnPreviewFailed += OnPreviewHostPreviewFailed;
-
-        // 5. new host connected
-        var started = await manager.StartAsync().ConfigureAwait(true);
-        if (!started)
-        {
-            PreviewDiagnostics.Error("PreviewHost", "[Manager Recovery] Failed to start new PreviewHost process.");
-            manager.OnPreviewLoaded -= OnPreviewHostPreviewLoaded;
-            manager.OnPreviewFailed -= OnPreviewHostPreviewFailed;
-            try { manager.Dispose(); } catch { }
-            return null;
-        }
-
-        _previewHostProcessManager = manager;
-        PreviewDiagnostics.Info(
-            "PreviewHost",
-            $"[Manager Recovery] new host connected. New HostPID={_previewHostProcessManager.HostProcessId}");
-        return _previewHostProcessManager;
     }
 
-    private async Task<bool> ReplacePreviewWithPreviewHostAsync(
-        string path,
-        Guid clsid,
-        FilePreviewInfo? fileInfo,
-        int generation,
-        string requestId,
-        CancellationToken cancellationToken)
+    private Task<(int WidthPx, int HeightPx)> GetPreviewHostSizePxAsync()
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        if (generation != _previewGeneration || !string.Equals(requestId, _activePreviewRequestId, StringComparison.Ordinal))
+        if (Dispatcher.CheckAccess())
         {
-            PreviewDiagnostics.Info("PreviewHost", $"ReplacePreviewWithPreviewHost skipped requestId=\"{requestId}\" reason=\"generation-mismatch\" current={_previewGeneration} requested={generation} path=\"{path}\"");
-            return false;
+            return Task.FromResult(ReadPreviewHostSizePxOnUiThread());
         }
 
-        PreviewDiagnostics.Info(
-            "PreviewHost",
-            $"ReplacePreviewWithPreviewHost START requestId=\"{requestId}\" path=\"{path}\" clsid=\"{clsid:B}\" generation={generation}");
+        return Dispatcher.InvokeAsync(ReadPreviewHostSizePxOnUiThread).Task;
+    }
 
-        // 1. Clear only built-in preview content
-        ClearBuiltInPreviewContent();
-
-        // 2. Set loading request ID owner
-        SetLoadingRequestId(requestId);
-
-        // 3. Ensure ProcessManager is started
-        var manager = await EnsurePreviewHostProcessManagerAsync().ConfigureAwait(true);
-        if (manager is null)
-        {
-            ClearLoadingRequestId(requestId);
-            PreviewDiagnostics.Error("PreviewHost", $"ReplacePreviewWithPreviewHost FAILED requestId=\"{requestId}\" reason=\"ManagerStartFailed\"");
-            if (fileInfo is not null)
-            {
-                ReplacePreviewWithUnsupportedInfo(fileInfo, _text.Get("PreviewUnsupportedTitle"), _text.Get("PreviewUnsupportedHint"));
-            }
-            return false;
-        }
-
-        // 4. Place Control in Container & Set Visible
-        if (_previewHostControl is null)
-        {
-            _previewHostControl = new PreviewHostControl(manager);
-            PreviewShellHostContainer.Child = _previewHostControl;
-        }
-
-        ApplyShellPreviewHostBackground();
-        PreviewShellHostContainer.Visibility = Visibility.Visible;
-
-        PreviewDiagnostics.Info(
-            "PreviewHost",
-            $"Request state BEFORE attach requestId=\"{requestId}\" HostPID={manager.HostProcessId} PipeIsConnected={manager.IsConnected} IsAttached={_previewHostControl.IsAttached} ChildHwnd=0x{_previewHostControl.ProcessManager.ChildHwnd:X}");
-
-        // 5. Ensure Attached (reuse existing attach or explicit re-attach)
-        var attachTimeout = TimeSpan.FromSeconds(3);
-        var isAttached = await _previewHostControl.EnsureAttachedAsync(requestId, attachTimeout, cancellationToken).ConfigureAwait(true);
-
-        PreviewDiagnostics.Info(
-            "PreviewHost",
-            $"Request state AFTER attach requestId=\"{requestId}\" isAttached={isAttached} HostPID={manager.HostProcessId} PipeIsConnected={manager.IsConnected} IsAttached={_previewHostControl.IsAttached} ChildHwnd=0x{_previewHostControl.ProcessManager.ChildHwnd:X}");
-
-        if (!isAttached)
-        {
-            ClearLoadingRequestId(requestId);
-            PreviewDiagnostics.Error("PreviewHost", $"ReplacePreviewWithPreviewHost FAILED requestId=\"{requestId}\" reason=\"AttachTimeout\"");
-            if (fileInfo is not null && string.Equals(requestId, _activePreviewRequestId, StringComparison.Ordinal))
-            {
-                ReplacePreviewWithUnsupportedInfo(fileInfo, _text.Get("PreviewUnsupportedTitle"), _text.Get("PreviewUnsupportedHint"));
-            }
-            return false;
-        }
-
-        // 6. Re-check request validity
-        cancellationToken.ThrowIfCancellationRequested();
-        if (generation != _previewGeneration ||
-            !string.Equals(requestId, _activePreviewRequestId, StringComparison.Ordinal) ||
-            !IsPreviewPaneActuallyVisible)
-        {
-            ClearLoadingRequestId(requestId);
-            PreviewDiagnostics.Info("PreviewHost", $"ReplacePreviewWithPreviewHost cancelled after attach. requestId=\"{requestId}\"");
-            return false;
-        }
-
-        // 7. Convert the WPF layout size (DIPs) to physical pixels once.
+    private (int WidthPx, int HeightPx) ReadPreviewHostSizePxOnUiThread()
+    {
         double scaleX = 1.0;
         double scaleY = 1.0;
-        var source = PresentationSource.FromVisual(_previewHostControl);
+        var visual = (Visual?)_previewHostControl ?? PreviewShellHostContainer;
+        var source = PresentationSource.FromVisual(visual);
         if (source?.CompositionTarget is not null)
         {
             scaleX = source.CompositionTarget.TransformToDevice.M11;
             scaleY = source.CompositionTarget.TransformToDevice.M22;
         }
 
-        var wPx = Math.Max(1, (int)Math.Ceiling(_previewHostControl.ActualWidth * scaleX));
-        var hPx = Math.Max(1, (int)Math.Ceiling(_previewHostControl.ActualHeight * scaleY));
+        var wPx = _previewHostControl is not null
+            ? Math.Max(1, (int)Math.Ceiling(_previewHostControl.ActualWidth * scaleX))
+            : 0;
+        var hPx = _previewHostControl is not null
+            ? Math.Max(1, (int)Math.Ceiling(_previewHostControl.ActualHeight * scaleY))
+            : 0;
         if (wPx <= 1 || hPx <= 1)
         {
             wPx = Math.Max(1, (int)Math.Ceiling(PreviewShellHostContainer.ActualWidth * scaleX));
@@ -1634,116 +1713,183 @@ public partial class MainWindow
             }
         }
 
+        return (wPx, hPx);
+    }
+
+    private async Task<bool> ReplacePreviewWithPreviewHostAsync(
+        string path,
+        Guid clsid,
+        FilePreviewInfo? fileInfo,
+        int generation,
+        string requestId,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (generation != Volatile.Read(ref _previewGeneration)
+            || !string.Equals(requestId, Volatile.Read(ref _activePreviewRequestId), StringComparison.Ordinal))
+        {
+            PreviewDiagnostics.Info("PreviewHost", $"ReplacePreviewWithPreviewHost skipped requestId=\"{requestId}\" reason=\"generation-mismatch\" current={_previewGeneration} requested={generation}");
+            return false;
+        }
+
+        var expectedSelectionSignature = Volatile.Read(ref _activePreviewSelectionSignature);
+        PreviewDiagnostics.Info(
+            "PreviewHost",
+            $"ReplacePreviewWithPreviewHost START requestId=\"{requestId}\" fileName=\"{Path.GetFileName(path)}\" clsid=\"{clsid:B}\" generation={generation}");
+
+        // 1. Clear only built-in preview content
+        ClearBuiltInPreviewContent();
+
+        // 2. Set loading request ID owner
+        SetLoadingRequestId(requestId);
+
+        // 3. Execute load with completion monitoring, timeout, and at most 1 automatic host recovery retry
+        var coordinator = EnsurePreviewHostCoordinator();
+        var loadRequest = new PreviewHostLoadRequest(
+            BaseRequestId: requestId,
+            Generation: generation,
+            PaneId: _activePreviewHostPaneId,
+            FilePath: path,
+            Clsid: clsid.ToString("B"),
+            GetSizePxAsync: GetPreviewHostSizePxAsync,
+            IsStillValid: () =>
+                !_isClosingForSave
+                && Volatile.Read(ref _isPreviewPaneVisibleForHost) != 0
+                && generation == Volatile.Read(ref _previewGeneration)
+                && string.Equals(requestId, Volatile.Read(ref _activePreviewRequestId), StringComparison.Ordinal)
+                && string.Equals(expectedSelectionSignature, Volatile.Read(ref _activePreviewSelectionSignature), StringComparison.Ordinal));
+
+        PreviewHostLoadOutcome outcome;
         try
+        {
+            outcome = await coordinator.ExecuteLoadAsync(loadRequest, cancellationToken).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+            ClearLoadingRequestId(requestId);
+            return false;
+        }
+
+        ClearLoadingRequestId(requestId);
+
+        if (outcome.Status == PreviewHostLoadStatus.Cancelled
+            || generation != _previewGeneration
+            || !string.Equals(requestId, _activePreviewRequestId, StringComparison.Ordinal)
+            || !IsPreviewPaneActuallyVisible)
         {
             PreviewDiagnostics.Info(
                 "PreviewHost",
-                $"LoadPreviewAsync SEND START. requestId=\"{requestId}\" path=\"{path}\" clsid=\"{clsid:B}\" size={wPx}x{hPx} HostPID={manager.HostProcessId} PipeIsConnected={manager.IsConnected}");
-            await manager.LoadPreviewAsync(_activePreviewHostPaneId, path, clsid.ToString("B"), wPx, hPx, requestId).ConfigureAwait(true);
-            PreviewDiagnostics.Info("PreviewHost", $"LoadPreviewAsync SEND COMPLETE. requestId=\"{requestId}\"");
-            return true;
-        }
-        catch (Exception ex)
-        {
-            ClearLoadingRequestId(requestId);
-            PreviewDiagnostics.Error("PreviewHost", $"LoadPreviewAsync EXCEPTION requestId=\"{requestId}\" msg=\"{ex.Message}\"");
-            if (fileInfo is not null && string.Equals(requestId, _activePreviewRequestId, StringComparison.Ordinal))
-            {
-                ReplacePreviewWithUnsupportedInfo(fileInfo, _text.Get("PreviewUnsupportedTitle"), _text.Get("PreviewUnsupportedHint"));
-            }
+                $"ReplacePreviewWithPreviewHost finished as cancelled/stale requestId=\"{requestId}\" effectiveReq=\"{outcome.EffectiveRequestId}\" gen={generation} attempts={outcome.Attempts} recoveries={outcome.RecoveryCount} elapsedMs={outcome.ElapsedMs} reason=\"{outcome.Reason}\"");
             return false;
         }
+
+        if (outcome.Status == PreviewHostLoadStatus.Loaded)
+        {
+            PreviewDiagnostics.Info(
+                "PreviewHost",
+                $"ReplacePreviewWithPreviewHost LOADED requestId=\"{requestId}\" effectiveReq=\"{outcome.EffectiveRequestId}\" gen={generation} hostPid={outcome.HostProcessId} attempts={outcome.Attempts} recoveries={outcome.RecoveryCount} elapsedMs={outcome.ElapsedMs}");
+            SchedulePostLoadLayoutCorrection(
+                baseRequestId: requestId,
+                effectiveRequestId: outcome.EffectiveRequestId,
+                generation: generation,
+                filePath: outcome.LoadedEvent?.FilePath ?? path);
+            return true;
+        }
+
+        PreviewDiagnostics.Error(
+            "PreviewHost",
+            $"ReplacePreviewWithPreviewHost FAILED requestId=\"{requestId}\" effectiveReq=\"{outcome.EffectiveRequestId}\" gen={generation} status={outcome.Status} hostPid={outcome.HostProcessId} attempts={outcome.Attempts} recoveries={outcome.RecoveryCount} elapsedMs={outcome.ElapsedMs} reason=\"{outcome.Reason}\"");
+
+        ShowPreviewHostFailureFallback(path, fileInfo);
+        return false;
     }
 
-
-    private void OnPreviewHostPreviewLoaded(PreviewLoadedEvent evt)
+    private void ShowPreviewHostFailureFallback(string path, FilePreviewInfo? fileInfo)
     {
-        Dispatcher.InvokeAsync(async () =>
+        var ext = Path.GetExtension(path);
+        var isOffice = !string.IsNullOrEmpty(ext) && OfficeExtensions.Contains(ext);
+        if (fileInfo is not null)
         {
-            ClearLoadingRequestId(evt.RequestId);
-            if (!string.Equals(evt.RequestId, _activePreviewRequestId, StringComparison.Ordinal))
+            if (isOffice)
             {
+                ReplacePreviewWithUnsupportedInfo(
+                    fileInfo,
+                    _text.Get("PreviewOfficeFailedTitle"),
+                    _text.Get("PreviewOfficeFailedHint"));
+            }
+            else
+            {
+                ReplacePreviewWithUnsupportedInfo(
+                    fileInfo,
+                    _text.Get("PreviewUnsupportedTitle"),
+                    _text.Get("PreviewUnsupportedHint"));
+            }
+            return;
+        }
+
+        ReplacePreviewWithMessage(_text.Get("PreviewUnsupported"));
+    }
+
+    private void SchedulePostLoadLayoutCorrection(string baseRequestId, string effectiveRequestId, int generation, string filePath)
+    {
+        var loadedTimestamp = DateTime.Now;
+        var hostSnapshot = _previewHostControl;
+        if (hostSnapshot is null)
+        {
+            return;
+        }
+
+        PreviewDiagnostics.Info(
+            "PreviewHost",
+            $"[req=\"{effectiveRequestId}\" baseReq=\"{baseRequestId}\" gen={generation}] PreviewLoaded confirmed. Scheduling delayed layout correction...");
+
+        _ = Dispatcher.InvokeAsync(async () =>
+        {
+            var execTimestamp = DateTime.Now;
+            var delayMs = (execTimestamp - loadedTimestamp).TotalMilliseconds;
+
+            if (!string.Equals(baseRequestId, _activePreviewRequestId, StringComparison.Ordinal)
+                || generation != _previewGeneration
+                || !IsPreviewPaneActuallyVisible
+                || !ReferenceEquals(hostSnapshot, _previewHostControl))
+            {
+                PreviewDiagnostics.Info(
+                    "PreviewHost",
+                    $"[req=\"{effectiveRequestId}\" gen={generation}] Delayed layout correction cancelled: state changed (active=\"{_activePreviewRequestId}\" currentGen={_previewGeneration} visible={IsPreviewPaneActuallyVisible}).");
                 return;
             }
 
-            var currentGen = _previewGeneration;
-            var requestId = evt.RequestId;
-            var loadedTimestamp = DateTime.Now;
+            PreviewDiagnostics.Info("PreviewHost", $"[req=\"{effectiveRequestId}\" gen={generation}] Executing delayed layout correction (delay={delayMs:F1}ms).");
+            await hostSnapshot.RequestResizeAsync(isCorrection: true, requestId: effectiveRequestId, generation: generation).ConfigureAwait(true);
 
-            PreviewDiagnostics.Info("PreviewHost", $"[req=\"{requestId}\" gen={currentGen}] PreviewLoaded confirmed elapsed={evt.ElapsedMs}ms. Scheduling delayed layout correction...");
-
-            // Schedule delayed layout correction at DispatcherPriority.Loaded (max 1 correction per load)
-            await Dispatcher.InvokeAsync(async () =>
+            if (IsExcelPreviewExtension(filePath) && ReferenceEquals(hostSnapshot, _previewHostControl))
             {
-                var execTimestamp = DateTime.Now;
-                var delayMs = (execTimestamp - loadedTimestamp).TotalMilliseconds;
-
-                if (!string.Equals(requestId, _activePreviewRequestId, StringComparison.Ordinal))
-                {
-                    PreviewDiagnostics.Info("PreviewHost", $"[req=\"{requestId}\" gen={currentGen}] Delayed layout correction cancelled: requestId-mismatch (active=\"{_activePreviewRequestId}\"). scheduled={loadedTimestamp:HH:mm:ss.fff} exec={execTimestamp:HH:mm:ss.fff}");
-                    return;
-                }
-
-                if (currentGen != _previewGeneration)
-                {
-                    PreviewDiagnostics.Info("PreviewHost", $"[req=\"{requestId}\" gen={currentGen}] Delayed layout correction cancelled: generation-outdated (currentGen={_previewGeneration}). scheduled={loadedTimestamp:HH:mm:ss.fff} exec={execTimestamp:HH:mm:ss.fff}");
-                    return;
-                }
-
-                if (!IsPreviewPaneActuallyVisible)
-                {
-                    PreviewDiagnostics.Info("PreviewHost", $"[req=\"{requestId}\" gen={currentGen}] Delayed layout correction cancelled: pane-invisible. scheduled={loadedTimestamp:HH:mm:ss.fff} exec={execTimestamp:HH:mm:ss.fff}");
-                    return;
-                }
-
-                if (_previewHostControl is null)
-                {
-                    PreviewDiagnostics.Info("PreviewHost", $"[req=\"{requestId}\" gen={currentGen}] Delayed layout correction cancelled: host-null. scheduled={loadedTimestamp:HH:mm:ss.fff} exec={execTimestamp:HH:mm:ss.fff}");
-                    return;
-                }
-
-                PreviewDiagnostics.Info("PreviewHost", $"[req=\"{requestId}\" gen={currentGen}] Executing delayed layout correction (delay={delayMs:F1}ms).");
-                await _previewHostControl.RequestResizeAsync(isCorrection: true, requestId: requestId, generation: currentGen).ConfigureAwait(true);
-            }, System.Windows.Threading.DispatcherPriority.Loaded);
-            if (IsExcelPreviewExtension(evt.FilePath) && _previewHostControl is { } host)
-                await CorrectExcelPreviewLayoutAsync(requestId, currentGen, host);
-        });
+                await CorrectExcelPreviewLayoutAsync(baseRequestId, effectiveRequestId, generation, hostSnapshot);
+            }
+        }, System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
-    private async Task CorrectExcelPreviewLayoutAsync(string requestId, int generation, PreviewHostControl host)
+    private async Task CorrectExcelPreviewLayoutAsync(string baseRequestId, string effectiveRequestId, int generation, PreviewHostControl host)
     {
         // DoPreview returning does not mean Excel has finished laying out its children.
         // Give its message loop time to finish, then reproduce a real resize, twice at most.
         foreach (var delay in new[] { 250, 750 })
         {
             await Task.Delay(delay);
-            if (generation != _previewGeneration || requestId != _activePreviewRequestId ||
+            if (generation != _previewGeneration || !string.Equals(baseRequestId, _activePreviewRequestId, StringComparison.Ordinal) ||
                 !IsPreviewPaneActuallyVisible || !ReferenceEquals(host, _previewHostControl) ||
                 !host.IsAttached || !host.ProcessManager.IsConnected)
                 return;
             try
             {
-                await host.ProcessManager.SendMessageAsync(new RefreshExcelLayoutCommand { RequestId = requestId });
+                await host.ProcessManager.SendMessageAsync(new RefreshExcelLayoutCommand { RequestId = effectiveRequestId });
             }
             catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
             {
-                PreviewDiagnostics.Error("PreviewHost", $"Excel layout correction failed requestId={requestId}: {ex.Message}");
+                PreviewDiagnostics.Error("PreviewHost", $"Excel layout correction failed requestId={effectiveRequestId}: {ex.Message}");
                 return;
             }
         }
-    }
-
-    private void OnPreviewHostPreviewFailed(PreviewFailedEvent evt)
-    {
-        Dispatcher.InvokeAsync(() =>
-        {
-            ClearLoadingRequestId(evt.RequestId);
-            if (string.Equals(evt.RequestId, _activePreviewRequestId, StringComparison.Ordinal))
-            {
-                PreviewDiagnostics.Error("PreviewHost", $"PreviewFailed stage=\"{evt.Stage}\" code=0x{evt.ErrorCode:X8} msg=\"{evt.Message}\"");
-                ReplacePreviewWithMessage(_text.Get("PreviewUnsupported"));
-            }
-        });
     }
 
 
@@ -1766,7 +1912,7 @@ public partial class MainWindow
             var startSuccess = await procMgr.StartAsync().ConfigureAwait(true);
             if (startSuccess && generation == _previewGeneration && string.Equals(requestId, _activePreviewRequestId, StringComparison.Ordinal))
             {
-                var ctrl = new FileKakari.Preview.PreviewHostControl(procMgr);
+                var ctrl = new FileKakari.Preview.PreviewHostControl(procMgr, ownsProcessManager: true);
                 ClearPreviewContent();
                 ApplyShellPreviewHostBackground();
                 PreviewShellHostContainer.Child = ctrl;
@@ -1970,7 +2116,11 @@ public partial class MainWindow
 
     private void ClearShellPreviewHost(bool failOnDisposeFailure = false)
     {
-        if (_previewHostProcessManager is not null)
+        if (_previewHostCoordinator is not null)
+        {
+            _ = _previewHostCoordinator.UnloadPreviewAsync(_activePreviewHostPaneId);
+        }
+        else if (_previewHostProcessManager is not null)
         {
             _ = _previewHostProcessManager.UnloadPreviewAsync(_activePreviewHostPaneId);
         }
@@ -2136,7 +2286,9 @@ public partial class MainWindow
     {
         var previousGeneration = _previewGeneration;
         var generation = Interlocked.Increment(ref _previewGeneration);
+        Volatile.Write(ref _activePreviewSelectionSignature, "");
         PreviewDiagnostics.Info("Preview", $"CancelPreviewLoad requestId=\"{_activePreviewRequestId}\" previousGeneration={previousGeneration} generation={generation}");
+        _previewHostCoordinator?.CancelActiveAttempt("cancel-preview-load");
         _previewCancellation?.Cancel();
         _previewCancellation?.Dispose();
         _previewCancellation = null;
@@ -2634,6 +2786,11 @@ public partial class MainWindow
 
     private void ClearWebViewForShutdown()
     {
+        Volatile.Write(ref _isPreviewPaneVisibleForHost, 0);
+        if (_previewHostCoordinator is not null)
+        {
+            _ = _previewHostCoordinator.DisposeAsync();
+        }
         try
         {
             PreviewWebView.CoreWebView2?.Stop();

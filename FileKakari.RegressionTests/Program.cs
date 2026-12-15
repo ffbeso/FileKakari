@@ -2132,6 +2132,8 @@ try
             "MediaPreviewHtmlBuilder enabled loop when loopVideoSetting is false.");
         return Task.CompletedTask;
     });
+
+    await PreviewHostRecoveryChecks.RunAllAsync(CheckAsync);
 }
 catch (Exception ex)
 {

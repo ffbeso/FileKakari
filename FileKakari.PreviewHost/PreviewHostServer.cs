@@ -283,15 +283,22 @@ public sealed class PreviewHostServer : IDisposable
                     var loadWPx = root.GetProperty("widthPx").GetInt32();
                     var loadHPx = root.GetProperty("heightPx").GetInt32();
 
-                    _activeRequestId = requestId;
+                    Volatile.Write(ref _activeRequestId, requestId);
                     var captureReqId = requestId;
-                    HostPerfLog.Write($"[Server.ProcessCommand] LoadPreview command received req=\"{captureReqId}\" path='{filePath}' clsid='{clsid}'");
+                    HostPerfLog.Write($"[Server.ProcessCommand] LoadPreview command received req=\"{captureReqId}\" fileName=\"{Path.GetFileName(filePath)}\" clsid='{clsid}'");
 
                     EnqueueStaAction(() =>
                     {
                         if (Volatile.Read(ref _shutdownState) != 0)
                         {
                             HostPerfLog.Write($"[Server.StaAction] LoadPreview skipped (shutdown) req=\"{captureReqId}\"");
+                            return;
+                        }
+
+                        var currentActiveBeforeLoad = Volatile.Read(ref _activeRequestId);
+                        if (!string.Equals(currentActiveBeforeLoad, captureReqId, StringComparison.Ordinal))
+                        {
+                            HostPerfLog.Write($"[Server.StaAction] LoadPreview skipped before-load (superseded) req=\"{captureReqId}\" activeReq=\"{currentActiveBeforeLoad}\"");
                             return;
                         }
 
@@ -315,9 +322,10 @@ public sealed class PreviewHostServer : IDisposable
                         HostPerfLog.Write($"[Server.StaAction] LoadPreview executing req=\"{captureReqId}\" threadId={Environment.CurrentManagedThreadId}");
                         var res = _previewSession.Load(captureReqId, filePath, clsid, _hostHwnd, clientWidthPx, clientHeightPx);
 
-                        if (_activeRequestId != captureReqId)
+                        var currentActiveAfterLoad = Volatile.Read(ref _activeRequestId);
+                        if (!string.Equals(currentActiveAfterLoad, captureReqId, StringComparison.Ordinal))
                         {
-                            HostPerfLog.Write($"[Server.StaAction] LoadPreview completed but inactive req=\"{captureReqId}\" activeReq=\"{_activeRequestId}\"");
+                            HostPerfLog.Write($"[Server.StaAction] LoadPreview completed but inactive req=\"{captureReqId}\" activeReq=\"{currentActiveAfterLoad}\"");
                             return;
                         }
 
@@ -353,6 +361,7 @@ public sealed class PreviewHostServer : IDisposable
                 case "UnloadPreview":
                     var unloadPaneId = root.GetProperty("paneId").GetString() ?? "";
                     var unloadReqId = requestId;
+                    Volatile.Write(ref _activeRequestId, "");
                     HostPerfLog.Write($"[Server.ProcessCommand] UnloadPreview command received req=\"{unloadReqId}\"");
                     EnqueueStaAction(() =>
                     {
@@ -361,6 +370,7 @@ public sealed class PreviewHostServer : IDisposable
                             return;
                         }
 
+                        _loadedRequestId = "";
                         _previewSession.Unload(unloadReqId);
                         HostPerfLog.Write($"[Server.SendMessage] PreviewUnloaded req=\"{unloadReqId}\"");
                         _ = SendMessageAsync(new PreviewUnloadedEventMessage
@@ -423,7 +433,8 @@ public sealed class PreviewHostServer : IDisposable
     private void RefreshExcelLayout(string requestId)
     {
         // Validate on the STA too: the UI's request can become stale while queued in IPC.
-        if (string.IsNullOrEmpty(requestId) || requestId != _activeRequestId ||
+        var activeRequestId = Volatile.Read(ref _activeRequestId);
+        if (string.IsNullOrEmpty(requestId) || requestId != activeRequestId ||
             requestId != _loadedRequestId || !_previewSession.HasActiveSession ||
             _hostHwnd == IntPtr.Zero || !NativeMethods.IsWindowVisible(_hostHwnd))
             return;

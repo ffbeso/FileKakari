@@ -13,6 +13,11 @@ namespace FileKakari.Preview;
 
 public sealed class PreviewHostProcessManager : IDisposable
 {
+    public static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromSeconds(3);
+    public static readonly TimeSpan DefaultReadyTimeout = TimeSpan.FromSeconds(5);
+
+    private readonly string? _customExePath;
+    private readonly Func<string, int, string, Process?>? _processStarter;
     private Process? _process;
     private NamedPipeClientStream? _pipeClient;
     private StreamReader? _reader;
@@ -21,11 +26,39 @@ public sealed class PreviewHostProcessManager : IDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly PreviewHostJobObject _jobObject = new();
     private int _disposeState;
-    private readonly string _sessionToken = Guid.NewGuid().ToString("N");
-    private readonly string _pipeName = $"FileKakari.PreviewHost.{Process.GetCurrentProcess().Id}.{Guid.NewGuid():N}";
+    private int _disconnectNotified;
+    private Task? _cleanupTask;
+    private readonly string _sessionToken;
+    private readonly string _pipeName;
 
-    public bool IsConnected => _pipeClient is { IsConnected: true } && _process is { HasExited: false };
-    public int HostProcessId => _process?.Id ?? 0;
+    public PreviewHostProcessManager()
+        : this(customExePath: null, customPipeName: null, customSessionToken: null, processStarter: null)
+    {
+    }
+
+    internal PreviewHostProcessManager(
+        string? customExePath,
+        string? customPipeName,
+        string? customSessionToken,
+        Func<string, int, string, Process?>? processStarter)
+    {
+        _customExePath = customExePath;
+        _pipeName = string.IsNullOrEmpty(customPipeName)
+            ? $"FileKakari.PreviewHost.{Process.GetCurrentProcess().Id}.{Guid.NewGuid():N}"
+            : customPipeName;
+        _sessionToken = string.IsNullOrEmpty(customSessionToken)
+            ? Guid.NewGuid().ToString("N")
+            : customSessionToken;
+        _processStarter = processStarter;
+    }
+
+    public bool IsDisposed => Volatile.Read(ref _disposeState) != 0;
+    public bool IsConnected =>
+        Volatile.Read(ref _disposeState) == 0
+        && Volatile.Read(ref _disconnectNotified) == 0
+        && _pipeClient is { IsConnected: true }
+        && (_process is null || !_process.HasExited);
+    public int HostProcessId { get; private set; }
     public long ChildHwnd { get; private set; }
 
     public event Action<AttachedEvent>? OnAttached;
@@ -34,9 +67,10 @@ public sealed class PreviewHostProcessManager : IDisposable
     public event Action<PreviewLoadedEvent>? OnPreviewLoaded;
     public event Action<PreviewFailedEvent>? OnPreviewFailed;
     public event Action<PreviewUnloadedEvent>? OnPreviewUnloaded;
+    public event Action<string>? OnDisconnected;
     public event Action? OnExited;
 
-    public async Task LoadPreviewAsync(string paneId, string filePath, string clsid, int widthPx, int heightPx, string requestId = "")
+    public async Task<bool> LoadPreviewAsync(string paneId, string filePath, string clsid, int widthPx, int heightPx, string requestId = "")
     {
         var cmd = new LoadPreviewCommand
         {
@@ -47,81 +81,108 @@ public sealed class PreviewHostProcessManager : IDisposable
             WidthPx = widthPx,
             HeightPx = heightPx
         };
-        await SendMessageAsync(cmd).ConfigureAwait(false);
+        return await SendMessageAsync(cmd).ConfigureAwait(false);
     }
 
-    public async Task UnloadPreviewAsync(string paneId, string requestId = "")
+    public async Task<bool> UnloadPreviewAsync(string paneId, string requestId = "")
     {
         var cmd = new UnloadPreviewCommand
         {
             RequestId = string.IsNullOrEmpty(requestId) ? Guid.NewGuid().ToString("N") : requestId,
             PaneId = paneId
         };
-        await SendMessageAsync(cmd).ConfigureAwait(false);
+        return await SendMessageAsync(cmd).ConfigureAwait(false);
     }
 
 
-    public async Task<bool> StartAsync()
+    public async Task<bool> StartAsync(
+        TimeSpan? connectTimeout = null,
+        TimeSpan? readyTimeout = null,
+        CancellationToken cancellationToken = default)
     {
-        var exePath = PreviewHostPathResolver.ResolvePreviewHostPath();
-        if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
-        {
-            PreviewDiagnostics.Error("PreviewHost", "PreviewHost.exe path not found.");
-            return false;
-        }
-
+        var effectiveConnectTimeout = connectTimeout ?? DefaultConnectTimeout;
+        var effectiveReadyTimeout = readyTimeout ?? DefaultReadyTimeout;
         var currentPid = Process.GetCurrentProcess().Id;
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = exePath,
-            Arguments = $"--pipe \"{_pipeName}\" --parent-pid {currentPid} --token \"{_sessionToken}\"",
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
 
         try
         {
-            _process = Process.Start(startInfo);
-            if (_process is null)
+            if (_processStarter is not null)
             {
-                PreviewDiagnostics.Error("PreviewHost", "Failed to start PreviewHost process.");
-                return false;
+                _process = _processStarter(_pipeName, currentPid, _sessionToken);
+            }
+            else
+            {
+                var exePath = _customExePath ?? PreviewHostPathResolver.ResolvePreviewHostPath();
+                if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
+                {
+                    PreviewDiagnostics.Error("PreviewHost", "PreviewHost.exe path not found.");
+                    return false;
+                }
+
+                var startInfo = new ProcessStartInfo
+                {
+                    FileName = exePath,
+                    Arguments = $"--pipe \"{_pipeName}\" --parent-pid {currentPid} --token \"{_sessionToken}\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+
+                _process = Process.Start(startInfo);
+                if (_process is null)
+                {
+                    PreviewDiagnostics.Error("PreviewHost", "Failed to start PreviewHost process.");
+                    return false;
+                }
+
+                _process.OutputDataReceived += (s, e) =>
+                {
+                    if (!string.IsNullOrEmpty(e.Data))
+                    {
+                        PreviewDiagnostics.Info("PreviewHostStdOut", e.Data);
+                        PerfLog.Write($"[PreviewHostHostLog] {e.Data}");
+                    }
+                };
+                _process.ErrorDataReceived += (s, e) =>
+                {
+                    if (!string.IsNullOrEmpty(e.Data))
+                    {
+                        PreviewDiagnostics.Error("PreviewHostStdErr", e.Data);
+                        PerfLog.Write($"[PreviewHostHostErr] {e.Data}");
+                    }
+                };
+                _process.BeginOutputReadLine();
+                _process.BeginErrorReadLine();
             }
 
-            _process.OutputDataReceived += (s, e) =>
+            if (_process is not null)
             {
-                if (!string.IsNullOrEmpty(e.Data))
+                HostProcessId = _process.Id;
+                _process.EnableRaisingEvents = true;
+                var processRef = _process;
+                processRef.Exited += (s, e) =>
                 {
-                    PreviewDiagnostics.Info("PreviewHostStdOut", e.Data);
-                    PerfLog.Write($"[PreviewHostHostLog] {e.Data}");
-                }
-            };
-            _process.ErrorDataReceived += (s, e) =>
-            {
-                if (!string.IsNullOrEmpty(e.Data))
-                {
-                    PreviewDiagnostics.Error("PreviewHostStdErr", e.Data);
-                    PerfLog.Write($"[PreviewHostHostErr] {e.Data}");
-                }
-            };
-            _process.BeginOutputReadLine();
-            _process.BeginErrorReadLine();
+                    var exitCode = -1;
+                    try { exitCode = processRef.ExitCode; } catch { }
+                    PreviewDiagnostics.Info("PreviewHost", $"PreviewHost process exited. HostPID={HostProcessId} Code={exitCode}");
+                    if (Volatile.Read(ref _disposeState) == 0)
+                    {
+                        OnExited?.Invoke();
+                        NotifyDisconnected($"process-exited:code={exitCode}");
+                    }
+                };
 
-            _process.EnableRaisingEvents = true;
-            _process.Exited += (s, e) =>
-            {
-                PreviewDiagnostics.Info("PreviewHost", $"PreviewHost process exited. Code={_process.ExitCode}");
-                OnExited?.Invoke();
-            };
-
-
-            _jobObject.AddProcess(_process);
+                _jobObject.AddProcess(_process);
+            }
 
             // Connect Named Pipe
             _pipeClient = new NamedPipeClientStream(".", _pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-            await _pipeClient.ConnectAsync(3000, _cts.Token).ConfigureAwait(false);
+            using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, cancellationToken))
+            {
+                connectCts.CancelAfter(effectiveConnectTimeout);
+                await _pipeClient.ConnectAsync(connectCts.Token).ConfigureAwait(false);
+            }
 
             _reader = new StreamReader(_pipeClient, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 1024, leaveOpen: true);
             _writer = new StreamWriter(_pipeClient, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), bufferSize: 1024, leaveOpen: true);
@@ -132,13 +193,34 @@ public sealed class PreviewHostProcessManager : IDisposable
                 ParentProcessId = currentPid,
                 SessionToken = _sessionToken
             };
-            await SendMessageAsync(initCmd).ConfigureAwait(false);
+            if (!await SendMessageAsync(initCmd).ConfigureAwait(false))
+            {
+                PreviewDiagnostics.Error("PreviewHost", $"Failed to send Initialize command. HostPID={HostProcessId}");
+                Dispose();
+                return false;
+            }
 
-            // Wait for Ready event
-            var readyLine = await _reader.ReadLineAsync(_cts.Token).ConfigureAwait(false);
+            // Wait for Ready event with explicit timeout
+            string? readyLine;
+            using (var readyCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, cancellationToken))
+            {
+                readyCts.CancelAfter(effectiveReadyTimeout);
+                try
+                {
+                    readyLine = await _reader.ReadLineAsync(readyCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && !_cts.IsCancellationRequested)
+                {
+                    PreviewDiagnostics.Error("PreviewHost", $"Ready handshake timed out after {effectiveReadyTimeout.TotalMilliseconds:F0}ms. HostPID={HostProcessId}");
+                    Dispose();
+                    return false;
+                }
+            }
+
             if (readyLine is null)
             {
-                PreviewDiagnostics.Error("PreviewHost", "Received null response for Ready message.");
+                PreviewDiagnostics.Error("PreviewHost", $"Received null response for Ready message. HostPID={HostProcessId}");
+                Dispose();
                 return false;
             }
 
@@ -146,10 +228,15 @@ public sealed class PreviewHostProcessManager : IDisposable
             if (readyEvent?.Type != "Ready")
             {
                 PreviewDiagnostics.Error("PreviewHost", $"Unexpected initial message from PreviewHost: {readyLine}");
+                Dispose();
                 return false;
             }
 
-            PreviewDiagnostics.Info("PreviewHost", $"PreviewHost connected successfully. HostPID={readyEvent.HostProcessId}");
+            if (readyEvent.HostProcessId > 0)
+            {
+                HostProcessId = readyEvent.HostProcessId;
+            }
+            PreviewDiagnostics.Info("PreviewHost", $"PreviewHost connected successfully. HostPID={HostProcessId}");
 
             // Start listening task
             _ = ListenLoopAsync();
@@ -158,136 +245,195 @@ public sealed class PreviewHostProcessManager : IDisposable
         }
         catch (Exception ex)
         {
-            PreviewDiagnostics.Error("PreviewHost", $"StartAsync failed: {ex.Message}");
+            PreviewDiagnostics.Error("PreviewHost", $"StartAsync failed: {ex.Message} HostPID={HostProcessId}");
             Dispose();
             return false;
         }
     }
 
-    public async Task SendMessageAsync<T>(T message) where T : IpcMessageBase
+    public async Task<bool> SendMessageAsync<T>(T message) where T : IpcMessageBase
     {
         if (_writer is null || !IsConnected)
         {
-            PreviewDiagnostics.Error("PreviewHost", $"SendMessageAsync skipped (not connected or writer null) msgType={typeof(T).Name} isConnected={IsConnected} hostPid={HostProcessId}");
-            return;
+            PreviewDiagnostics.Error("PreviewHost", $"SendMessageAsync skipped (not connected or writer null) req=\"{message.RequestId}\" msgType={typeof(T).Name} isConnected={IsConnected} hostPid={HostProcessId}");
+            return false;
         }
 
         var reqId = message.RequestId;
         var json = JsonSerializer.Serialize(message);
         PreviewDiagnostics.Info("PreviewHost", $"[IPC Send START] req=\"{reqId}\" msgType={message.Type} hostPid={HostProcessId} pipeConnected={_pipeClient?.IsConnected}");
 
-        await _sendLock.WaitAsync().ConfigureAwait(false);
+        var lockAcquired = false;
         try
         {
+            await _sendLock.WaitAsync(_cts.Token).ConfigureAwait(false);
+            lockAcquired = true;
+
+            if (_writer is null || !IsConnected)
+            {
+                PreviewDiagnostics.Error("PreviewHost", $"[IPC Send SKIPPED] req=\"{reqId}\" msgType={message.Type} reason=\"disconnected-before-write\" hostPid={HostProcessId}");
+                return false;
+            }
+
             await _writer.WriteLineAsync(json.AsMemory(), _cts.Token).ConfigureAwait(false);
             await _writer.FlushAsync(_cts.Token).ConfigureAwait(false);
-            PreviewDiagnostics.Info("PreviewHost", $"[IPC Send COMPLETE] req=\"{reqId}\" msgType={message.Type}");
+            PreviewDiagnostics.Info("PreviewHost", $"[IPC Send COMPLETE] req=\"{reqId}\" msgType={message.Type} hostPid={HostProcessId}");
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            PreviewDiagnostics.Info("PreviewHost", $"[IPC Send CANCELED] req=\"{reqId}\" msgType={message.Type} hostPid={HostProcessId}");
+            return false;
         }
         catch (Exception ex)
         {
-            PreviewDiagnostics.Error("PreviewHost", $"[IPC Send EXCEPTION] req=\"{reqId}\" msgType={message.Type} msg=\"{ex.Message}\"");
+            PreviewDiagnostics.Error("PreviewHost", $"[IPC Send EXCEPTION] req=\"{reqId}\" msgType={message.Type} hostPid={HostProcessId} msg=\"{ex.Message}\"");
+            NotifyDisconnected($"send-exception:{ex.GetType().Name}");
+            return false;
         }
         finally
         {
-            _sendLock.Release();
+            if (lockAcquired)
+            {
+                try { _sendLock.Release(); } catch (ObjectDisposedException) { }
+            }
         }
+    }
+
+    private void NotifyDisconnected(string reason)
+    {
+        if (Interlocked.Exchange(ref _disconnectNotified, 1) != 0)
+        {
+            return;
+        }
+
+        if (Volatile.Read(ref _disposeState) != 0)
+        {
+            return;
+        }
+
+        PreviewDiagnostics.Error("PreviewHost", $"PreviewHost disconnected. HostPID={HostProcessId} reason=\"{reason}\"");
+        OnDisconnected?.Invoke(reason);
     }
 
     private async Task ListenLoopAsync()
     {
-        while (!_cts.Token.IsCancellationRequested && _reader is not null && IsConnected)
+        var exitReason = "listen-loop-ended";
+        try
         {
-            try
+            while (!_cts.Token.IsCancellationRequested && _reader is not null && IsConnected)
             {
-                var line = await _reader.ReadLineAsync(_cts.Token).ConfigureAwait(false);
-                if (line is null)
+                try
                 {
-                    PreviewDiagnostics.Info("PreviewHost", "[IPC Receive EOF] Pipe stream reached EOF.");
+                    var line = await _reader.ReadLineAsync(_cts.Token).ConfigureAwait(false);
+                    if (line is null)
+                    {
+                        PreviewDiagnostics.Info("PreviewHost", $"[IPC Receive EOF] Pipe stream reached EOF. HostPID={HostProcessId}");
+                        exitReason = "pipe-eof";
+                        break;
+                    }
+
+                    if (line.Length > PreviewHostIpcProtocol.MaxMessageLength)
+                    {
+                        PreviewDiagnostics.Error("PreviewHost", "Received message exceeding max length limit.");
+                        continue;
+                    }
+
+                    using var doc = JsonDocument.Parse(line);
+                    var type = doc.RootElement.GetProperty("type").GetString();
+
+                    switch (type)
+                    {
+                        case "Attached":
+                            var attached = JsonSerializer.Deserialize<AttachedEvent>(line);
+                            if (attached is not null)
+                            {
+                                ChildHwnd = attached.ChildHwnd;
+                                PreviewDiagnostics.Info("PreviewHost", $"[IPC Recv Attached] req=\"{attached.RequestId}\" hostPid={HostProcessId} childHwnd=0x{attached.ChildHwnd:X} parentHwnd=0x{attached.ParentHwnd:X}");
+                                OnAttached?.Invoke(attached);
+                            }
+                            break;
+
+                        case "Resized":
+                            var resized = JsonSerializer.Deserialize<ResizedEvent>(line);
+                            if (resized is not null)
+                            {
+                                PreviewDiagnostics.Info("PreviewHost", $"[IPC Recv Resized] req=\"{resized.RequestId}\" hostPid={HostProcessId} size={resized.WidthPx}x{resized.HeightPx}");
+                                OnResized?.Invoke(resized);
+                            }
+                            break;
+
+                        case "ProcessError":
+                            var procErr = JsonSerializer.Deserialize<ProcessErrorEvent>(line);
+                            if (procErr is not null)
+                            {
+                                PreviewDiagnostics.Error("PreviewHost", $"[IPC Recv ProcessError] req=\"{procErr.RequestId}\" hostPid={HostProcessId} msg=\"{procErr.ErrorMessage}\"");
+                                OnProcessError?.Invoke(procErr);
+                            }
+                            break;
+
+                        case "PreviewLoaded":
+                            var loaded = JsonSerializer.Deserialize<PreviewLoadedEvent>(line);
+                            if (loaded is not null)
+                            {
+                                PreviewDiagnostics.Info("PreviewHost", $"[IPC Recv PreviewLoaded] req=\"{loaded.RequestId}\" hostPid={HostProcessId} elapsedMs={loaded.ElapsedMs} fileName=\"{Path.GetFileName(loaded.FilePath)}\"");
+                                OnPreviewLoaded?.Invoke(loaded);
+                            }
+                            break;
+
+                        case "PreviewFailed":
+                            var failed = JsonSerializer.Deserialize<PreviewFailedEvent>(line);
+                            if (failed is not null)
+                            {
+                                PreviewDiagnostics.Error("PreviewHost", $"[IPC Recv PreviewFailed] req=\"{failed.RequestId}\" hostPid={HostProcessId} stage={failed.Stage} code=0x{failed.ErrorCode:X8} msg=\"{failed.Message}\" elapsedMs={failed.ElapsedMs}");
+                                OnPreviewFailed?.Invoke(failed);
+                            }
+                            break;
+
+                        case "PreviewUnloaded":
+                            var unloaded = JsonSerializer.Deserialize<PreviewUnloadedEvent>(line);
+                            if (unloaded is not null)
+                            {
+                                PreviewDiagnostics.Info("PreviewHost", $"[IPC Recv PreviewUnloaded] req=\"{unloaded.RequestId}\" hostPid={HostProcessId}");
+                                OnPreviewUnloaded?.Invoke(unloaded);
+                            }
+                            break;
+
+                        case "Pong":
+                            // Heartbeat response
+                            break;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    exitReason = "canceled";
                     break;
                 }
-
-                if (line.Length > PreviewHostIpcProtocol.MaxMessageLength)
+                catch (JsonException ex)
                 {
-                    PreviewDiagnostics.Error("PreviewHost", "Received message exceeding max length limit.");
-                    continue;
+                    PreviewDiagnostics.Error("PreviewHost", $"ListenLoopAsync malformed JSON: {ex.Message} HostPID={HostProcessId}");
                 }
-
-                using var doc = JsonDocument.Parse(line);
-                var type = doc.RootElement.GetProperty("type").GetString();
-                var reqId = doc.RootElement.TryGetProperty("requestId", out var reqProp) ? reqProp.GetString() ?? "" : "";
-
-                switch (type)
+                catch (Exception ex)
                 {
-                    case "Attached":
-                        var attached = JsonSerializer.Deserialize<AttachedEvent>(line);
-                        if (attached is not null)
-                        {
-                            ChildHwnd = attached.ChildHwnd;
-                            PreviewDiagnostics.Info("PreviewHost", $"[IPC Recv Attached] req=\"{attached.RequestId}\" childHwnd=0x{attached.ChildHwnd:X} parentHwnd=0x{attached.ParentHwnd:X}");
-                            OnAttached?.Invoke(attached);
-                        }
-                        break;
-
-                    case "Resized":
-                        var resized = JsonSerializer.Deserialize<ResizedEvent>(line);
-                        if (resized is not null)
-                        {
-                            PreviewDiagnostics.Info("PreviewHost", $"[IPC Recv Resized] req=\"{resized.RequestId}\" size={resized.WidthPx}x{resized.HeightPx}");
-                            OnResized?.Invoke(resized);
-                        }
-                        break;
-
-                    case "ProcessError":
-                        var procErr = JsonSerializer.Deserialize<ProcessErrorEvent>(line);
-                        if (procErr is not null)
-                        {
-                            PreviewDiagnostics.Error("PreviewHost", $"[IPC Recv ProcessError] req=\"{procErr.RequestId}\" msg=\"{procErr.ErrorMessage}\"");
-                            OnProcessError?.Invoke(procErr);
-                        }
-                        break;
-
-                    case "PreviewLoaded":
-                        var loaded = JsonSerializer.Deserialize<PreviewLoadedEvent>(line);
-                        if (loaded is not null)
-                        {
-                            PreviewDiagnostics.Info("PreviewHost", $"[IPC Recv PreviewLoaded] req=\"{loaded.RequestId}\" elapsedMs={loaded.ElapsedMs} path='{loaded.FilePath}'");
-                            OnPreviewLoaded?.Invoke(loaded);
-                        }
-                        break;
-
-                    case "PreviewFailed":
-                        var failed = JsonSerializer.Deserialize<PreviewFailedEvent>(line);
-                        if (failed is not null)
-                        {
-                            PreviewDiagnostics.Error("PreviewHost", $"[IPC Recv PreviewFailed] req=\"{failed.RequestId}\" stage={failed.Stage} code=0x{failed.ErrorCode:X8} msg=\"{failed.Message}\" elapsedMs={failed.ElapsedMs}");
-                            OnPreviewFailed?.Invoke(failed);
-                        }
-                        break;
-
-                    case "PreviewUnloaded":
-                        var unloaded = JsonSerializer.Deserialize<PreviewUnloadedEvent>(line);
-                        if (unloaded is not null)
-                        {
-                            PreviewDiagnostics.Info("PreviewHost", $"[IPC Recv PreviewUnloaded] req=\"{unloaded.RequestId}\"");
-                            OnPreviewUnloaded?.Invoke(unloaded);
-                        }
-                        break;
-
-                    case "Pong":
-                        // Heartbeat response
-                        break;
-
+                    PreviewDiagnostics.Error("PreviewHost", $"ListenLoopAsync exception: {ex.Message} HostPID={HostProcessId}");
+                    exitReason = $"read-exception:{ex.GetType().Name}";
+                    break;
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                PreviewDiagnostics.Error("PreviewHost", $"ListenLoopAsync exception: {ex.Message}");
             }
         }
+        finally
+        {
+            if (Volatile.Read(ref _disposeState) == 0)
+            {
+                NotifyDisconnected(exitReason);
+            }
+        }
+    }
+
+    public Task DisposeAsync()
+    {
+        Dispose();
+        return _cleanupTask ?? Task.CompletedTask;
     }
 
     public void Dispose()
@@ -297,62 +443,100 @@ public sealed class PreviewHostProcessManager : IDisposable
             return;
         }
 
-        if (_writer is not null)
+        // Never block the UI thread on IPC shutdown or process termination.
+        var writer = _writer;
+        var reader = _reader;
+        var pipeClient = _pipeClient;
+        var process = _process;
+        var hostPid = HostProcessId;
+
+        _writer = null;
+        _reader = null;
+        _pipeClient = null;
+        _process = null;
+
+        _cleanupTask = Task.Run(() => CleanupResourcesInBackground(writer, reader, pipeClient, process, hostPid));
+    }
+
+    private void CleanupResourcesInBackground(
+        StreamWriter? writer,
+        StreamReader? reader,
+        NamedPipeClientStream? pipeClient,
+        Process? process,
+        int hostPid)
+    {
+        if (writer is not null && pipeClient is { IsConnected: true } && (process is null || !process.HasExited))
         {
+            var lockAcquired = false;
             try
             {
-                SendMessageAsync(new ShutdownCommand()).Wait(200);
+                lockAcquired = _sendLock.Wait(100);
+                if (lockAcquired)
+                {
+                    using var shutdownCts = new CancellationTokenSource(150);
+                    var json = JsonSerializer.Serialize(new ShutdownCommand());
+                    var writeTask = Task.Run(async () =>
+                    {
+                        await writer.WriteLineAsync(json.AsMemory(), shutdownCts.Token).ConfigureAwait(false);
+                        await writer.FlushAsync(shutdownCts.Token).ConfigureAwait(false);
+                    });
+                    writeTask.Wait(150);
+                }
             }
             catch (AggregateException ex) when (ex.InnerException is not null && IsExpectedShutdownException(ex.InnerException)) { }
-            catch (TaskCanceledException) { }
-            catch (IOException) { }
-            catch (ObjectDisposedException) { }
+            catch (Exception ex) when (IsExpectedShutdownException(ex)) { }
+            catch { }
+            finally
+            {
+                if (lockAcquired)
+                {
+                    try { _sendLock.Release(); } catch (ObjectDisposedException) { }
+                }
+            }
         }
 
-        _cts.Cancel();
+        try { _cts.Cancel(); } catch (ObjectDisposedException) { }
 
-        try
-        {
-            _writer?.Flush();
-            _writer?.Dispose();
-        }
+        try { pipeClient?.Dispose(); }
         catch (IOException) { }
         catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) { }
 
-        try
-        {
-            _reader?.Dispose();
-        }
+        try { writer?.Dispose(); }
         catch (IOException) { }
         catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) { }
 
-        try
-        {
-            _pipeClient?.Dispose();
-        }
+        try { reader?.Dispose(); }
         catch (IOException) { }
         catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) { }
 
-        if (_process is { HasExited: false })
+        if (process is not null)
         {
             try
             {
-                if (!_process.WaitForExit(300))
+                if (!process.HasExited && !process.WaitForExit(300))
                 {
-                    _process.Kill();
+                    PreviewDiagnostics.Info("PreviewHost", $"Killing unresponsive PreviewHost process. HostPID={hostPid}");
+                    process.Kill();
+                    process.WaitForExit(300);
                 }
             }
             catch { }
+            finally
+            {
+                try { process.Dispose(); } catch { }
+            }
         }
 
-        _process?.Dispose();
-        _jobObject.Dispose();
-        _sendLock.Dispose();
-        _cts.Dispose();
+        try { _jobObject.Dispose(); } catch { }
+        try { _sendLock.Dispose(); } catch { }
+        try { _cts.Dispose(); } catch { }
     }
 
     private static bool IsExpectedShutdownException(Exception exception)
     {
-        return exception is TaskCanceledException or IOException or ObjectDisposedException;
+        return exception is OperationCanceledException or IOException or ObjectDisposedException or InvalidOperationException;
     }
 }

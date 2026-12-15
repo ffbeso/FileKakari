@@ -1,0 +1,668 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using FileKakari.Preview;
+using FileKakari.PreviewHost;
+
+internal static class PreviewHostRecoveryChecks
+{
+    public static async Task RunAllAsync(Func<string, Func<Task>, Task> checkAsync)
+    {
+        await checkAsync("preview-host-recovery-on-load-timeout", VerifyLoadTimeoutRecoveryAsync);
+        await checkAsync("preview-host-recovery-on-send-failure-disconnect-and-attach-timeout", VerifyTransportAndAttachFaultRecoveryAsync);
+        await checkAsync("preview-host-timeout-and-disconnect-race-recovers-once", VerifyConcurrentTimeoutAndDisconnectRecoversOnceAsync);
+        await checkAsync("preview-host-retry-limit-and-next-selection-recovery", VerifyRetryLimitAndSubsequentNormalSelectionAsync);
+        await checkAsync("preview-host-stale-response-after-selection-change-and-hide", VerifySelectionChangeAndDelayedResponseIsolationAsync);
+        await checkAsync("preview-host-no-restart-on-handler-error-or-cancel", VerifyNoRestartOnHandlerErrorOrCancelAsync);
+        await checkAsync("preview-host-process-manager-ipc-and-nonblocking-dispose", VerifyProcessManagerIpcAndNonBlockingDisposeAsync);
+        await checkAsync("preview-host-server-queue-skips-superseded-and-clears-on-unload", VerifyPreviewHostServerQueueBehaviorAsync);
+    }
+
+    private static async Task VerifyLoadTimeoutRecoveryAsync()
+    {
+        var factory = new FakePreviewHostFactory();
+        factory.EnqueueHost(host => host.LoadBehavior = (_, _, _) => LoadBehaviorResult.Hang);
+        factory.EnqueueHost(host => host.LoadBehavior = (reqId, path, h) =>
+        {
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(15);
+                h.EmitLoaded(reqId, path);
+            });
+            return LoadBehaviorResult.Sent;
+        });
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            factory,
+            attachTimeout: TimeSpan.FromMilliseconds(150),
+            defaultLoadTimeout: TimeSpan.FromMilliseconds(80),
+            officeLoadTimeout: TimeSpan.FromMilliseconds(80),
+            maxAutoRetries: 1);
+
+        var outcome = await coordinator.ExecuteLoadAsync(
+            CreateRequest("req-1", generation: 1, @"C:\dummy\book.xlsx", () => true),
+            CancellationToken.None);
+
+        Require(outcome.Status == PreviewHostLoadStatus.Loaded, $"Expected Loaded after timeout recovery, got {outcome.Status} ({outcome.Reason}).");
+        Require(outcome.Attempts == 2, $"Expected 2 attempts, got {outcome.Attempts}.");
+        Require(outcome.RecoveryCount == 1, $"Expected 1 recovery, got {outcome.RecoveryCount}.");
+        Require(outcome.EffectiveRequestId == "req-1-r1", $"Expected new retry requestId 'req-1-r1', got '{outcome.EffectiveRequestId}'.");
+        Require(factory.CreatedHosts.Count == 2, $"Expected 2 hosts created, got {factory.CreatedHosts.Count}.");
+        Require(factory.CreatedHosts[0].Disposed, "Timed-out first host was not disposed.");
+        Require(factory.CreatedHosts[0].TotalEventSubscriberCount == 0, "Old host still retained event subscribers.");
+        Require(!factory.CreatedHosts[1].Disposed, "Healthy recovered host was unexpectedly disposed.");
+        Require(factory.CreatedHosts[1].TotalEventSubscriberCount == 3, "Recovered host should have exactly 3 coordinator event subscriptions.");
+        Require(outcome.HostProcessId == factory.CreatedHosts[1].HostProcessId, "Outcome did not report recovered host PID.");
+
+        await coordinator.DisposeAsync();
+        Require(factory.CreatedHosts[1].Disposed && factory.CreatedHosts[1].TotalEventSubscriberCount == 0, "Coordinator DisposeAsync did not clean up active host.");
+    }
+
+    private static async Task VerifyTransportAndAttachFaultRecoveryAsync()
+    {
+        // 1. Send failure -> recover once -> succeed
+        {
+            var factory = new FakePreviewHostFactory();
+            factory.EnqueueHost(host => host.LoadBehavior = (_, _, _) => LoadBehaviorResult.SendFailed);
+            factory.EnqueueHost(host => host.LoadBehavior = (reqId, path, h) =>
+            {
+                h.EmitLoaded(reqId, path);
+                return LoadBehaviorResult.Sent;
+            });
+
+            var coordinator = new PreviewHostSessionCoordinator(
+                factory,
+                attachTimeout: TimeSpan.FromMilliseconds(100),
+                defaultLoadTimeout: TimeSpan.FromMilliseconds(200),
+                officeLoadTimeout: TimeSpan.FromMilliseconds(200));
+
+            var outcome = await coordinator.ExecuteLoadAsync(
+                CreateRequest("req-send", 1, @"C:\dummy\a.xlsx", () => true),
+                CancellationToken.None);
+
+            Require(outcome.Status == PreviewHostLoadStatus.Loaded && outcome.RecoveryCount == 1 && factory.CreatedHosts.Count == 2,
+                $"Send-failure recovery failed: {outcome.Status} recoveries={outcome.RecoveryCount} hosts={factory.CreatedHosts.Count}");
+            Require(factory.CreatedHosts[0].Disposed, "Send-failed host was not disposed.");
+            await coordinator.DisposeAsync();
+        }
+
+        // 2. Host unexpected disconnect/exit after send -> recover once -> succeed
+        {
+            var factory = new FakePreviewHostFactory();
+            factory.EnqueueHost(host => host.LoadBehavior = (_, _, h) =>
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(15);
+                    h.SimulateDisconnect("process-exited:code=-1073741819");
+                });
+                return LoadBehaviorResult.Sent;
+            });
+            factory.EnqueueHost(host => host.LoadBehavior = (reqId, path, h) =>
+            {
+                h.EmitLoaded(reqId, path);
+                return LoadBehaviorResult.Sent;
+            });
+
+            var coordinator = new PreviewHostSessionCoordinator(
+                factory,
+                attachTimeout: TimeSpan.FromMilliseconds(100),
+                defaultLoadTimeout: TimeSpan.FromMilliseconds(500),
+                officeLoadTimeout: TimeSpan.FromMilliseconds(500));
+
+            var outcome = await coordinator.ExecuteLoadAsync(
+                CreateRequest("req-crash", 2, @"C:\dummy\b.xlsx", () => true),
+                CancellationToken.None);
+
+            Require(outcome.Status == PreviewHostLoadStatus.Loaded && outcome.RecoveryCount == 1 && factory.CreatedHosts.Count == 2,
+                $"Crash/disconnect recovery failed: {outcome.Status} recoveries={outcome.RecoveryCount} hosts={factory.CreatedHosts.Count}");
+            Require(factory.CreatedHosts[0].Disposed, "Crashed host was not disposed.");
+            await coordinator.DisposeAsync();
+        }
+
+        // 3. Attach timeout -> recover once -> succeed
+        {
+            var factory = new FakePreviewHostFactory();
+            factory.EnqueueHost(host => host.AttachResult = false);
+            factory.EnqueueHost(host => host.LoadBehavior = (reqId, path, h) =>
+            {
+                h.EmitLoaded(reqId, path);
+                return LoadBehaviorResult.Sent;
+            });
+
+            var coordinator = new PreviewHostSessionCoordinator(
+                factory,
+                attachTimeout: TimeSpan.FromMilliseconds(60),
+                defaultLoadTimeout: TimeSpan.FromMilliseconds(200),
+                officeLoadTimeout: TimeSpan.FromMilliseconds(200));
+
+            var outcome = await coordinator.ExecuteLoadAsync(
+                CreateRequest("req-attach", 3, @"C:\dummy\c.xlsx", () => true),
+                CancellationToken.None);
+
+            Require(outcome.Status == PreviewHostLoadStatus.Loaded && outcome.RecoveryCount == 1 && factory.CreatedHosts.Count == 2,
+                $"Attach-timeout recovery failed: {outcome.Status} recoveries={outcome.RecoveryCount} hosts={factory.CreatedHosts.Count}");
+            Require(factory.CreatedHosts[0].Disposed, "Attach-failed host was not disposed.");
+            await coordinator.DisposeAsync();
+        }
+    }
+
+    private static async Task VerifyConcurrentTimeoutAndDisconnectRecoversOnceAsync()
+    {
+        var factory = new FakePreviewHostFactory();
+        factory.EnqueueHost(host => host.LoadBehavior = (_, _, h) =>
+        {
+            // Fire disconnect right around the timeout window to verify single-winner resolution.
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(55);
+                h.SimulateDisconnect("pipe-eof");
+                h.SimulateDisconnect("process-exited:code=1");
+            });
+            return LoadBehaviorResult.Hang;
+        });
+        factory.EnqueueHost(host => host.LoadBehavior = (reqId, path, h) =>
+        {
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(15);
+                h.EmitLoaded(reqId, path);
+            });
+            return LoadBehaviorResult.Sent;
+        });
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            factory,
+            attachTimeout: TimeSpan.FromMilliseconds(100),
+            defaultLoadTimeout: TimeSpan.FromMilliseconds(60),
+            officeLoadTimeout: TimeSpan.FromMilliseconds(60),
+            maxAutoRetries: 1);
+
+        var outcome = await coordinator.ExecuteLoadAsync(
+            CreateRequest("req-race", 1, @"C:\dummy\race.xlsx", () => true),
+            CancellationToken.None);
+
+        Require(outcome.Status == PreviewHostLoadStatus.Loaded, $"Expected Loaded, got {outcome.Status} ({outcome.Reason}).");
+        Require(outcome.RecoveryCount == 1 && outcome.Attempts == 2, $"Expected exactly 1 recovery, got attempts={outcome.Attempts} recoveries={outcome.RecoveryCount}.");
+        Require(factory.CreatedHosts.Count == 2, $"Duplicate recovery spawned extra hosts: {factory.CreatedHosts.Count}.");
+        await coordinator.DisposeAsync();
+    }
+
+    private static async Task VerifyRetryLimitAndSubsequentNormalSelectionAsync()
+    {
+        var factory = new FakePreviewHostFactory();
+        // Two consecutive host failures for request 1
+        factory.EnqueueHost(host => host.LoadBehavior = (_, _, _) => LoadBehaviorResult.Hang);
+        factory.EnqueueHost(host => host.LoadBehavior = (_, _, h) =>
+        {
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(15);
+                h.SimulateDisconnect("pipe-eof");
+            });
+            return LoadBehaviorResult.Sent;
+        });
+        // Third host for next user selection succeeds immediately
+        factory.EnqueueHost(host => host.LoadBehavior = (reqId, path, h) =>
+        {
+            h.EmitLoaded(reqId, path);
+            return LoadBehaviorResult.Sent;
+        });
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            factory,
+            attachTimeout: TimeSpan.FromMilliseconds(100),
+            defaultLoadTimeout: TimeSpan.FromMilliseconds(70),
+            officeLoadTimeout: TimeSpan.FromMilliseconds(70),
+            maxAutoRetries: 1);
+
+        var failedOutcome = await coordinator.ExecuteLoadAsync(
+            CreateRequest("req-double-fail", 1, @"C:\dummy\broken.xlsx", () => true),
+            CancellationToken.None);
+
+        Require(failedOutcome.Status == PreviewHostLoadStatus.FailedHost, $"Expected FailedHost after 2 failures, got {failedOutcome.Status}.");
+        Require(failedOutcome.Attempts == 2 && failedOutcome.RecoveryCount == 1, $"Retry limit violated: attempts={failedOutcome.Attempts} recoveries={failedOutcome.RecoveryCount}.");
+        Require(factory.CreatedHosts.Count == 2, $"Expected 2 hosts for failed operation, got {factory.CreatedHosts.Count}.");
+        Require(factory.CreatedHosts[0].Disposed && factory.CreatedHosts[1].Disposed, "Both failed hosts must be disposed.");
+        Require(factory.CreatedHosts[0].TotalEventSubscriberCount == 0 && factory.CreatedHosts[1].TotalEventSubscriberCount == 0,
+            "Disposed hosts leaked event subscriptions.");
+
+        var nextOutcome = await coordinator.ExecuteLoadAsync(
+            CreateRequest("req-next-ok", 2, @"C:\dummy\ok.xlsx", () => true),
+            CancellationToken.None);
+
+        Require(nextOutcome.Status == PreviewHostLoadStatus.Loaded, $"Next normal selection failed: {nextOutcome.Status} ({nextOutcome.Reason}).");
+        Require(nextOutcome.Attempts == 1 && nextOutcome.RecoveryCount == 0, $"Next selection unexpectedly retried: attempts={nextOutcome.Attempts} recoveries={nextOutcome.RecoveryCount}.");
+        Require(factory.CreatedHosts.Count == 3, $"Expected 3 total hosts, got {factory.CreatedHosts.Count}.");
+        Require(factory.CreatedHosts[2].TotalEventSubscriberCount == 3, "Active host subscription count drifted.");
+
+        // Reuse healthy host for another normal selection without restarting
+        var reuseOutcome = await coordinator.ExecuteLoadAsync(
+            CreateRequest("req-reuse-ok", 3, @"C:\dummy\ok2.xlsx", () => true),
+            CancellationToken.None);
+        Require(reuseOutcome.Status == PreviewHostLoadStatus.Loaded && reuseOutcome.RecoveryCount == 0 && factory.CreatedHosts.Count == 3,
+            "Healthy host was unnecessarily restarted during normal navigation.");
+
+        await coordinator.DisposeAsync();
+    }
+
+    private static async Task VerifySelectionChangeAndDelayedResponseIsolationAsync()
+    {
+        var factory = new FakePreviewHostFactory();
+        var host1LoadStarted = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowHost2Response = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        FakePreviewHostInstance? firstHostRef = null;
+        factory.EnqueueHost(host =>
+        {
+            firstHostRef = host;
+            host.LoadBehavior = (reqId, _, _) =>
+            {
+                host1LoadStarted.TrySetResult(reqId);
+                return LoadBehaviorResult.Hang;
+            };
+        });
+        factory.EnqueueHost(host => host.LoadBehavior = (reqId, path, h) =>
+        {
+            _ = Task.Run(async () =>
+            {
+                await allowHost2Response.Task;
+                h.EmitLoaded(reqId, path);
+            });
+            return LoadBehaviorResult.Sent;
+        });
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            factory,
+            attachTimeout: TimeSpan.FromMilliseconds(100),
+            defaultLoadTimeout: TimeSpan.FromMilliseconds(300),
+            officeLoadTimeout: TimeSpan.FromMilliseconds(300),
+            maxAutoRetries: 1);
+
+        var activeGeneration = 1;
+        var previewVisible = true;
+        using var ctsA = new CancellationTokenSource();
+
+        var taskA = coordinator.ExecuteLoadAsync(
+            CreateRequest("req-A", 1, @"C:\dummy\A.xlsx", () => previewVisible && activeGeneration == 1),
+            ctsA.Token);
+
+        var firstReqId = await host1LoadStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Require(firstReqId == "req-A", "First request did not reach host.");
+
+        // Move selection to file B while A is still waiting.
+        activeGeneration = 2;
+        ctsA.Cancel();
+
+        var outcomeA = await taskA;
+        Require(outcomeA.Status == PreviewHostLoadStatus.Cancelled, $"Expected A to be Cancelled, got {outcomeA.Status}.");
+        Require(outcomeA.RecoveryCount == 0, $"Cancelled request A must not trigger recovery (recoveries={outcomeA.RecoveryCount}).");
+        Require(factory.CreatedHosts.Count == 1, $"Cancelled request A must not spawn a new host (hosts={factory.CreatedHosts.Count}).");
+
+        // Now start file B on a new host after host1 disconnects, and fire a delayed response from host1 for A.
+        firstHostRef!.SimulateDisconnect("old-host-died-later");
+        using var ctsB = new CancellationTokenSource();
+        var taskB = coordinator.ExecuteLoadAsync(
+            CreateRequest("req-B", 2, @"C:\dummy\B.xlsx", () => previewVisible && activeGeneration == 2),
+            ctsB.Token);
+
+        // Wait briefly so B is actively waiting on host2
+        await Task.Delay(40);
+        Require(!taskB.IsCompleted, "Request B completed prematurely.");
+
+        // Old host emits delayed Loaded & Failed events for A and even tries matching req-B from the wrong host instance.
+        firstHostRef.EmitLoaded("req-A", @"C:\dummy\A.xlsx");
+        firstHostRef.EmitFailed("req-B", "DoPreview", -1, "stale-host-error");
+        await Task.Delay(30);
+        Require(!taskB.IsCompleted, "Delayed response from old host corrupted or completed request B.");
+
+        // Complete B normally
+        allowHost2Response.TrySetResult();
+        var outcomeB = await taskB;
+        Require(outcomeB.Status == PreviewHostLoadStatus.Loaded && outcomeB.EffectiveRequestId == "req-B",
+            $"Request B failed after stale host responses: {outcomeB.Status} ({outcomeB.Reason}).");
+
+        // Verify F3 hide while waiting cancels without recovery retry
+        previewVisible = false;
+        var hiddenOutcome = await coordinator.ExecuteLoadAsync(
+            CreateRequest("req-hidden", 3, @"C:\dummy\C.xlsx", () => previewVisible && activeGeneration == 3),
+            CancellationToken.None);
+        Require(hiddenOutcome.Status == PreviewHostLoadStatus.Cancelled && hiddenOutcome.RecoveryCount == 0,
+            $"Hidden preview pane should cancel without recovery: {hiddenOutcome.Status}.");
+
+        await coordinator.DisposeAsync();
+    }
+
+    private static async Task VerifyNoRestartOnHandlerErrorOrCancelAsync()
+    {
+        var factory = new FakePreviewHostFactory();
+        factory.EnqueueHost(host => host.LoadBehavior = (reqId, path, h) =>
+        {
+            if (path.EndsWith("corrupt.xlsx", StringComparison.OrdinalIgnoreCase))
+            {
+                h.EmitFailed(reqId, "DoPreview", unchecked((int)0x80004005), "Protected view / handler error");
+            }
+            else
+            {
+                h.EmitLoaded(reqId, path);
+            }
+            return LoadBehaviorResult.Sent;
+        });
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            factory,
+            attachTimeout: TimeSpan.FromMilliseconds(100),
+            defaultLoadTimeout: TimeSpan.FromMilliseconds(200),
+            officeLoadTimeout: TimeSpan.FromMilliseconds(200),
+            maxAutoRetries: 1);
+
+        var failed = await coordinator.ExecuteLoadAsync(
+            CreateRequest("req-corrupt", 1, @"C:\dummy\corrupt.xlsx", () => true),
+            CancellationToken.None);
+
+        Require(failed.Status == PreviewHostLoadStatus.FailedHandler, $"Expected FailedHandler, got {failed.Status}.");
+        Require(failed.Attempts == 1 && failed.RecoveryCount == 0, $"Handler error must not retry/restart: attempts={failed.Attempts} recoveries={failed.RecoveryCount}.");
+        Require(factory.CreatedHosts.Count == 1 && !factory.CreatedHosts[0].Disposed, "Host was unnecessarily restarted on handler error.");
+
+        var nextOk = await coordinator.ExecuteLoadAsync(
+            CreateRequest("req-good", 2, @"C:\dummy\good.xlsx", () => true),
+            CancellationToken.None);
+
+        Require(nextOk.Status == PreviewHostLoadStatus.Loaded && factory.CreatedHosts.Count == 1,
+            $"Same host should serve next file without restart: status={nextOk.Status} hosts={factory.CreatedHosts.Count}.");
+
+        await coordinator.DisposeAsync();
+    }
+
+    private static async Task VerifyProcessManagerIpcAndNonBlockingDisposeAsync()
+    {
+        // 1. Unconnected SendMessageAsync returns false (does not silently succeed)
+        using (var unconnected = new PreviewHostProcessManager())
+        {
+            var sent = await unconnected.LoadPreviewAsync("primary", @"C:\dummy\a.xlsx", "{00000000-0000-0000-0000-000000000000}", 400, 300, "req-unconnected");
+            Require(!sent, "LoadPreviewAsync returned true when host was not connected.");
+        }
+
+        // 2. Ready handshake timeout does not hang StartAsync
+        {
+            var pipeName = $"FileKakari.TestReadyTimeout.{Guid.NewGuid():N}";
+            using var serverPipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            var serverTask = Task.Run(async () =>
+            {
+                await serverPipe.WaitForConnectionAsync();
+                using var reader = new StreamReader(serverPipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 1024, leaveOpen: true);
+                _ = await reader.ReadLineAsync();
+                // Intentionally never send Ready
+                await Task.Delay(500);
+            });
+
+            using var mgr = new PreviewHostProcessManager(null, pipeName, "token-timeout", (_, _, _) => null);
+            var sw = Stopwatch.StartNew();
+            var started = await mgr.StartAsync(
+                connectTimeout: TimeSpan.FromMilliseconds(500),
+                readyTimeout: TimeSpan.FromMilliseconds(120));
+            sw.Stop();
+            Require(!started, "StartAsync unexpectedly succeeded when server never sent Ready.");
+            Require(sw.ElapsedMilliseconds < 2000, $"Ready timeout took too long: {sw.ElapsedMilliseconds}ms.");
+            await mgr.DisposeAsync();
+            try { serverPipe.Dispose(); } catch { }
+            try { await serverTask; } catch { }
+        }
+
+        // 3. Connected pipe EOF triggers OnDisconnected, subsequent send returns false, and Dispose() does not block caller
+        {
+            var pipeName = $"FileKakari.TestDisconnect.{Guid.NewGuid():N}";
+            var token = "token-disconnect";
+            var closePipeTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var serverPipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            var serverTask = Task.Run(async () =>
+            {
+                try
+                {
+                    await serverPipe.WaitForConnectionAsync();
+                    using var reader = new StreamReader(serverPipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 1024, leaveOpen: true);
+                    using var writer = new StreamWriter(serverPipe, new UTF8Encoding(false), bufferSize: 1024, leaveOpen: true);
+                    _ = await reader.ReadLineAsync(); // Initialize
+                    await writer.WriteLineAsync(JsonSerializer.Serialize(new ReadyEvent { ProtocolVersion = 1, HostProcessId = 4242 }));
+                    await writer.FlushAsync();
+                    await closePipeTcs.Task;
+                }
+                finally
+                {
+                    serverPipe.Dispose();
+                }
+            });
+
+            var disconnectedReason = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var mgr = new PreviewHostProcessManager(null, pipeName, token, (_, _, _) => null);
+            mgr.OnDisconnected += reason => disconnectedReason.TrySetResult(reason);
+
+            var started = await mgr.StartAsync(
+                connectTimeout: TimeSpan.FromMilliseconds(1000),
+                readyTimeout: TimeSpan.FromMilliseconds(1000));
+            Require(started && mgr.IsConnected && mgr.HostProcessId == 4242, "Manager failed to connect to test pipe server.");
+
+            // Drop server pipe to simulate abrupt host exit/disconnect
+            closePipeTcs.TrySetResult();
+            var reason = await disconnectedReason.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Require(!string.IsNullOrEmpty(reason), "OnDisconnected did not report a reason.");
+            Require(!mgr.IsConnected, "Manager remained IsConnected=true after pipe EOF.");
+
+            var sentAfterDisconnect = await mgr.SendMessageAsync(new PingCommand { RequestId = "ping-after-eof" });
+            Require(!sentAfterDisconnect, "SendMessageAsync returned true after pipe disconnect.");
+
+            var disposeSw = Stopwatch.StartNew();
+            mgr.Dispose();
+            disposeSw.Stop();
+            Require(disposeSw.ElapsedMilliseconds < 100, $"Dispose() blocked caller thread for {disposeSw.ElapsedMilliseconds}ms.");
+            await mgr.DisposeAsync();
+            await serverTask;
+        }
+    }
+
+    private static Task VerifyPreviewHostServerQueueBehaviorAsync()
+    {
+        using var server = new PreviewHostServer($"queue-test-{Guid.NewGuid():N}", Environment.ProcessId, "test-token");
+        var processCommand = typeof(PreviewHostServer).GetMethod("ProcessCommand", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var activeReqField = typeof(PreviewHostServer).GetField("_activeRequestId", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        // Queue req-old followed immediately by req-new before STA runs: req-old must be skipped before load.
+        processCommand.Invoke(server, [JsonSerializer.Serialize(new
+        {
+            type = "LoadPreview",
+            requestId = "req-old",
+            paneId = "primary",
+            filePath = @"C:\nonexistent\old.xlsx",
+            previewHandlerClsid = "{00000000-0000-0000-0000-000000000000}",
+            widthPx = 400,
+            heightPx = 300
+        })]);
+        processCommand.Invoke(server, [JsonSerializer.Serialize(new
+        {
+            type = "LoadPreview",
+            requestId = "req-new",
+            paneId = "primary",
+            filePath = @"C:\nonexistent\new.xlsx",
+            previewHandlerClsid = "{00000000-0000-0000-0000-000000000000}",
+            widthPx = 400,
+            heightPx = 300
+        })]);
+
+        Require((string?)activeReqField.GetValue(server) == "req-new", "PreviewHostServer did not track latest LoadPreview requestId.");
+
+        // UnloadPreview must clear _activeRequestId so queued LoadPreview is skipped before executing.
+        processCommand.Invoke(server, [JsonSerializer.Serialize(new
+        {
+            type = "UnloadPreview",
+            requestId = "req-unload",
+            paneId = "primary"
+        })]);
+        Require(string.IsNullOrEmpty((string?)activeReqField.GetValue(server)), "UnloadPreview did not clear _activeRequestId.");
+
+        server.ProcessPendingStaActions();
+        server.RequestShutdown();
+        server.ProcessPendingStaActions();
+        return Task.CompletedTask;
+    }
+
+    private static PreviewHostLoadRequest CreateRequest(string requestId, int generation, string path, Func<bool> isStillValid)
+    {
+        return new PreviewHostLoadRequest(
+            BaseRequestId: requestId,
+            Generation: generation,
+            PaneId: "primary",
+            FilePath: path,
+            Clsid: "{00020827-0000-0000-C000-000000000046}",
+            GetSizePxAsync: () => Task.FromResult((800, 600)),
+            IsStillValid: isStillValid);
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition)
+        {
+            throw new InvalidOperationException(message);
+        }
+    }
+
+    private enum LoadBehaviorResult
+    {
+        Sent,
+        SendFailed,
+        Hang
+    }
+
+    private sealed class FakePreviewHostFactory : IPreviewHostFactory
+    {
+        private readonly Queue<Action<FakePreviewHostInstance>> _configurations = new();
+        private int _nextPid = 10000;
+        public List<FakePreviewHostInstance> CreatedHosts { get; } = new();
+
+        public void EnqueueHost(Action<FakePreviewHostInstance> configure)
+        {
+            _configurations.Enqueue(configure);
+        }
+
+        public Task<IPreviewHostInstance?> CreateAndStartAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var host = new FakePreviewHostInstance(Interlocked.Increment(ref _nextPid));
+            if (_configurations.Count > 0)
+            {
+                _configurations.Dequeue()(host);
+            }
+            CreatedHosts.Add(host);
+            return Task.FromResult<IPreviewHostInstance?>(host);
+        }
+    }
+
+    private sealed class FakePreviewHostInstance : IPreviewHostInstance
+    {
+        private int _subscriberCount;
+        private event Action<PreviewLoadedEvent>? _previewLoaded;
+        private event Action<PreviewFailedEvent>? _previewFailed;
+        private event Action<string>? _disconnected;
+
+        public FakePreviewHostInstance(int pid)
+        {
+            HostProcessId = pid;
+        }
+
+        public int HostProcessId { get; }
+        public bool IsConnected { get; private set; } = true;
+        public bool Disposed { get; private set; }
+        public bool AttachResult { get; set; } = true;
+        public int TotalEventSubscriberCount => Volatile.Read(ref _subscriberCount);
+        public Func<string, string, FakePreviewHostInstance, LoadBehaviorResult> LoadBehavior { get; set; } = (reqId, path, host) =>
+        {
+            host.EmitLoaded(reqId, path);
+            return LoadBehaviorResult.Sent;
+        };
+
+        public event Action<PreviewLoadedEvent>? PreviewLoaded
+        {
+            add { _previewLoaded += value; Interlocked.Increment(ref _subscriberCount); }
+            remove { _previewLoaded -= value; Interlocked.Decrement(ref _subscriberCount); }
+        }
+
+        public event Action<PreviewFailedEvent>? PreviewFailed
+        {
+            add { _previewFailed += value; Interlocked.Increment(ref _subscriberCount); }
+            remove { _previewFailed -= value; Interlocked.Decrement(ref _subscriberCount); }
+        }
+
+        public event Action<string>? Disconnected
+        {
+            add { _disconnected += value; Interlocked.Increment(ref _subscriberCount); }
+            remove { _disconnected -= value; Interlocked.Decrement(ref _subscriberCount); }
+        }
+
+        public Task<bool> EnsureAttachedAsync(string requestId, TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(AttachResult && IsConnected && !Disposed);
+        }
+
+        public Task<bool> SendLoadPreviewAsync(string paneId, string filePath, string clsid, int widthPx, int heightPx, string requestId)
+        {
+            if (!IsConnected || Disposed)
+            {
+                return Task.FromResult(false);
+            }
+
+            var result = LoadBehavior(requestId, filePath, this);
+            return Task.FromResult(result != LoadBehaviorResult.SendFailed);
+        }
+
+        public Task<bool> SendUnloadPreviewAsync(string paneId, string requestId)
+        {
+            return Task.FromResult(IsConnected && !Disposed);
+        }
+
+        public void EmitLoaded(string requestId, string filePath)
+        {
+            _previewLoaded?.Invoke(new PreviewLoadedEvent
+            {
+                RequestId = requestId,
+                PaneId = "primary",
+                FilePath = filePath,
+                ElapsedMs = 12
+            });
+        }
+
+        public void EmitFailed(string requestId, string stage, int errorCode, string message)
+        {
+            _previewFailed?.Invoke(new PreviewFailedEvent
+            {
+                RequestId = requestId,
+                PaneId = "primary",
+                Stage = stage,
+                ErrorCode = errorCode,
+                Message = message,
+                ElapsedMs = 8
+            });
+        }
+
+        public void SimulateDisconnect(string reason)
+        {
+            IsConnected = false;
+            _disconnected?.Invoke(reason);
+        }
+
+        public Task DisposeAsync()
+        {
+            IsConnected = false;
+            Disposed = true;
+            return Task.CompletedTask;
+        }
+    }
+}

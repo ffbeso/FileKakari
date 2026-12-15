@@ -9,6 +9,7 @@ namespace FileKakari.Preview;
 public sealed class PreviewHostControl : HwndHost
 {
     private readonly PreviewHostProcessManager _processManager;
+    private readonly PreviewHostAuxiliaryIpcController _auxiliaryIpc;
     private readonly bool _ownsProcessManager;
     private readonly object _attachLock = new();
     private IntPtr _containerHwnd = IntPtr.Zero;
@@ -24,6 +25,11 @@ public sealed class PreviewHostControl : HwndHost
     {
         _processManager = processManager ?? throw new ArgumentNullException(nameof(processManager));
         _ownsProcessManager = ownsProcessManager;
+        _auxiliaryIpc = new PreviewHostAuxiliaryIpcController(
+            new ProcessManagerAuxiliarySender(_processManager),
+            canSendResize: () => !_isDisposed && IsAttached && _currentChildHwndValue != 0,
+            readResizeTarget: ReadCurrentResizeTarget,
+            onBeforeResizeSend: LogBeforeResizeSend);
         _processManager.OnAttached += ProcessManager_OnAttached;
         _processManager.OnExited += ProcessManager_OnExited;
         _processManager.OnDisconnected += ProcessManager_OnDisconnected;
@@ -39,12 +45,12 @@ public sealed class PreviewHostControl : HwndHost
 
         if ((bool)e.NewValue)
         {
-            _ = _processManager.SendMessageAsync(new ShowCommand { PaneId = "active-pane" });
+            _ = _auxiliaryIpc.RequestVisibilityAsync(isVisible: true);
             _ = RequestResizeAsync(isCorrection: true);
         }
         else
         {
-            _ = _processManager.SendMessageAsync(new HideCommand { PaneId = "active-pane" });
+            _ = _auxiliaryIpc.RequestVisibilityAsync(isVisible: false);
         }
     }
 
@@ -103,11 +109,11 @@ public sealed class PreviewHostControl : HwndHost
             currentHwnd = _currentChildHwndValue;
             IsAttached = false;
             _attachCommandSentForCurrentHwnd = false;
-            _lastSentWidthPx = -1;
-            _lastSentHeightPx = -1;
             previousTcs = _attachTcs;
             _attachTcs = null;
         }
+
+        _auxiliaryIpc.Reset(reason);
 
         if (shouldLog)
         {
@@ -332,7 +338,7 @@ public sealed class PreviewHostControl : HwndHost
         }
         if (_processManager.IsConnected)
         {
-            _ = _processManager.SendMessageAsync(new HideCommand { PaneId = "active-pane" });
+            _ = _auxiliaryIpc.SendImmediateHideOnDestroyAsync();
         }
         if (hwnd.Handle != IntPtr.Zero)
         {
@@ -340,21 +346,10 @@ public sealed class PreviewHostControl : HwndHost
         }
     }
 
-
-
-    private int _lastSentWidthPx = -1;
-    private int _lastSentHeightPx = -1;
-    private double _lastSentDpiX;
-    private double _lastSentDpiY;
-    private Task? _resizePump;
-    private bool _resizePending;
-    private bool _resizeCorrection;
-    private string? _resizeRequestId;
-    private int _resizeGeneration;
     private bool _isDisposed;
 
-    public int LastSentWidthPx => _lastSentWidthPx;
-    public int LastSentHeightPx => _lastSentHeightPx;
+    public int LastSentWidthPx => _auxiliaryIpc.LastSentWidthPx;
+    public int LastSentHeightPx => _auxiliaryIpc.LastSentHeightPx;
 
     public RECT GetHostClientRect()
     {
@@ -369,43 +364,16 @@ public sealed class PreviewHostControl : HwndHost
     public Task RequestResizeAsync(bool isCorrection = false, string? requestId = null, int generation = 0)
     {
         if (_isDisposed) return Task.CompletedTask;
-        _resizePending = true;
-        _resizeCorrection |= isCorrection;
-        if (isCorrection)
-        {
-            _resizeRequestId = requestId;
-            _resizeGeneration = generation;
-        }
-        if (_resizePump is null || _resizePump.IsCompleted) _resizePump = FlushResizeAsync();
-        return _resizePump;
+        return _auxiliaryIpc.RequestResizeAsync(isCorrection, requestId, generation);
     }
 
-    private async Task FlushResizeAsync()
+    private PreviewHostResizeTarget ReadCurrentResizeTarget()
     {
-        try
+        if (_isDisposed || !IsAttached || _currentChildHwndValue == 0)
         {
-            while (_resizePending && !_isDisposed)
-            {
-                // At most one send in flight and one latest size pending.
-                await Task.Delay(16);
-                if (_isDisposed) return;
-                var correction = _resizeCorrection;
-                var requestId = _resizeRequestId;
-                var generation = _resizeGeneration;
-                _resizePending = false;
-                _resizeCorrection = false;
-                await SendCurrentResizeAsync(correction, requestId, generation);
-            }
+            return default;
         }
-        catch (Exception ex) when (ex is ObjectDisposedException or System.IO.IOException or InvalidOperationException)
-        {
-            PreviewDiagnostics.Error("PreviewHostControl", $"Resize failed: {ex.Message}");
-        }
-    }
 
-    private async Task SendCurrentResizeAsync(bool isCorrection, string? requestId, int generation)
-    {
-        if (!_processManager.IsConnected || !IsAttached || _currentChildHwndValue == 0) return;
         double scaleX = 1.0;
         double scaleY = 1.0;
         var source = PresentationSource.FromVisual(this);
@@ -424,36 +392,31 @@ public sealed class PreviewHostControl : HwndHost
             pixelWidth = clientRect.Right - clientRect.Left;
             pixelHeight = clientRect.Bottom - clientRect.Top;
         }
-        if (!isCorrection && pixelWidth == _lastSentWidthPx && pixelHeight == _lastSentHeightPx
-            && scaleX == _lastSentDpiX && scaleY == _lastSentDpiY)
-        {
-            return;
-        }
 
-        var prevWidth = _lastSentWidthPx;
-        var prevHeight = _lastSentHeightPx;
+        return new PreviewHostResizeTarget(pixelWidth, pixelHeight, scaleX, scaleY, IsValid: true);
+    }
 
+    private void LogBeforeResizeSend(
+        bool isCorrection,
+        string? requestId,
+        int generation,
+        PreviewHostResizeTarget target,
+        int prevWidth,
+        int prevHeight)
+    {
         if (isCorrection)
         {
-            PreviewDiagnostics.Info("PreviewHostControl", $"[req=\"{requestId}\" gen={generation}] Delayed layout correction executing. ActualSize={ActualWidth:F1}x{ActualHeight:F1} scale={scaleX:F2}x{scaleY:F2} DIP->px={pixelWidth}x{pixelHeight} GetClientRect=({clientRect.Left},{clientRect.Top},{clientRect.Right},{clientRect.Bottom}) w={clientRect.Right - clientRect.Left} h={clientRect.Bottom - clientRect.Top} prevSent={prevWidth}x{prevHeight} newSent={pixelWidth}x{pixelHeight}");
+            if (PreviewDiagnostics.IsEnabled)
+            {
+                var clientRect = GetHostClientRect();
+                PreviewDiagnostics.Info("PreviewHostControl", $"[req=\"{requestId}\" gen={generation}] Delayed layout correction executing. ActualSize={ActualWidth:F1}x{ActualHeight:F1} scale={target.DpiX:F2}x{target.DpiY:F2} DIP->px={target.WidthPx}x{target.HeightPx} GetClientRect=({clientRect.Left},{clientRect.Top},{clientRect.Right},{clientRect.Bottom}) w={clientRect.Right - clientRect.Left} h={clientRect.Bottom - clientRect.Top} prevSent={prevWidth}x{prevHeight} newSent={target.WidthPx}x{target.HeightPx}");
+            }
         }
-        else
+        else if (PreviewDiagnostics.IsVerboseWriteActive)
         {
-            PreviewDiagnostics.Verbose("PreviewHostControl", $"Resize sent. ActualSize={ActualWidth:F1}x{ActualHeight:F1} scale={scaleX:F2}x{scaleY:F2} DIP->px={pixelWidth}x{pixelHeight} GetClientRect=({clientRect.Left},{clientRect.Top},{clientRect.Right},{clientRect.Bottom})");
+            var clientRect = GetHostClientRect();
+            PreviewDiagnostics.Verbose("PreviewHostControl", $"Resize sent. ActualSize={ActualWidth:F1}x{ActualHeight:F1} scale={target.DpiX:F2}x{target.DpiY:F2} DIP->px={target.WidthPx}x{target.HeightPx} GetClientRect=({clientRect.Left},{clientRect.Top},{clientRect.Right},{clientRect.Bottom})");
         }
-
-        await _processManager.SendMessageAsync(new ResizeCommand
-        {
-            PaneId = "active-pane",
-            WidthPx = pixelWidth,
-            HeightPx = pixelHeight,
-            DpiX = scaleX,
-            DpiY = scaleY
-        });
-        _lastSentWidthPx = pixelWidth;
-        _lastSentHeightPx = pixelHeight;
-        _lastSentDpiX = scaleX;
-        _lastSentDpiY = scaleY;
     }
 
     protected override void OnWindowPositionChanged(Rect rcBoundingBox)
@@ -481,7 +444,7 @@ public sealed class PreviewHostControl : HwndHost
         if (disposing)
         {
             _isDisposed = true;
-            _resizePending = false;
+            _auxiliaryIpc.Dispose();
             ResetIsAttached("Dispose");
             IsVisibleChanged -= PreviewHostControl_IsVisibleChanged;
             _processManager.OnAttached -= ProcessManager_OnAttached;

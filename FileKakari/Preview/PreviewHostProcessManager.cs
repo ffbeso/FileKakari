@@ -11,10 +11,23 @@ using System.Threading.Tasks;
 
 namespace FileKakari.Preview;
 
+public enum PreviewHostSendStatus
+{
+    Sent,
+    Disposed,
+    Disconnected,
+    CanceledBeforeLock,
+    TimedOutBeforeLock,
+    CanceledDuringWrite,
+    TimedOutDuringWrite,
+    TransportError
+}
+
 public sealed class PreviewHostProcessManager : IDisposable
 {
     public static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromSeconds(3);
     public static readonly TimeSpan DefaultReadyTimeout = TimeSpan.FromSeconds(5);
+    public static readonly TimeSpan DefaultAuxiliarySendTimeout = TimeSpan.FromSeconds(2);
 
     private readonly string? _customExePath;
     private readonly Func<string, int, string, Process?>? _processStarter;
@@ -86,12 +99,30 @@ public sealed class PreviewHostProcessManager : IDisposable
 
     public async Task<bool> UnloadPreviewAsync(string paneId, string requestId = "", CancellationToken cancellationToken = default)
     {
+        var status = await UnloadPreviewDetailedAsync(paneId, requestId, DefaultAuxiliarySendTimeout, cancellationToken).ConfigureAwait(false);
+        return status == PreviewHostSendStatus.Sent;
+    }
+
+    public Task<PreviewHostSendStatus> UnloadPreviewDetailedAsync(
+        string paneId,
+        string requestId = "",
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
         var cmd = new UnloadPreviewCommand
         {
             RequestId = string.IsNullOrEmpty(requestId) ? Guid.NewGuid().ToString("N") : requestId,
             PaneId = paneId
         };
-        return await SendMessageAsync(cmd, cancellationToken).ConfigureAwait(false);
+        return SendAuxiliaryMessageAsync(cmd, timeout, cancellationToken);
+    }
+
+    public Task<PreviewHostSendStatus> SendAuxiliaryMessageAsync<T>(
+        T message,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default) where T : IpcMessageBase
+    {
+        return SendMessageDetailedAsync(message, timeout ?? DefaultAuxiliarySendTimeout, cancellationToken);
     }
 
 
@@ -271,16 +302,31 @@ public sealed class PreviewHostProcessManager : IDisposable
 
     public async Task<bool> SendMessageAsync<T>(T message, CancellationToken cancellationToken = default) where T : IpcMessageBase
     {
+        var status = await SendMessageDetailedAsync(message, timeout: null, cancellationToken).ConfigureAwait(false);
+        return status == PreviewHostSendStatus.Sent;
+    }
+
+    public async Task<PreviewHostSendStatus> SendMessageDetailedAsync<T>(
+        T message,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default) where T : IpcMessageBase
+    {
+        if (Volatile.Read(ref _disposeState) != 0)
+        {
+            PreviewDiagnostics.Info("PreviewHost", $"SendMessage skipped (host disposing/disposed) req=\"{message.RequestId}\" msgType={typeof(T).Name} hostPid={HostProcessId}");
+            return PreviewHostSendStatus.Disposed;
+        }
+
         if (_writer is null || !IsConnected)
         {
             PreviewDiagnostics.Error("PreviewHost", $"SendMessageAsync skipped (not connected or writer null) req=\"{message.RequestId}\" msgType={typeof(T).Name} isConnected={IsConnected} hostPid={HostProcessId}");
-            return false;
+            return PreviewHostSendStatus.Disconnected;
         }
 
         if (cancellationToken.IsCancellationRequested)
         {
             PreviewDiagnostics.Info("PreviewHost", $"[IPC Send CANCELED] req=\"{message.RequestId}\" msgType={message.Type} stage=before-lock hostPid={HostProcessId}");
-            return false;
+            return PreviewHostSendStatus.CanceledBeforeLock;
         }
 
         var reqId = message.RequestId;
@@ -289,52 +335,111 @@ public sealed class PreviewHostProcessManager : IDisposable
 
         var lockAcquired = false;
         var writeStarted = false;
+        CancellationTokenSource? timeoutCts = null;
         try
         {
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, cancellationToken);
+            if (timeout.HasValue)
+            {
+                timeoutCts = new CancellationTokenSource(timeout.Value);
+            }
+
+            using var linkedCts = timeoutCts is not null
+                ? CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, cancellationToken, timeoutCts.Token)
+                : CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, cancellationToken);
+
             await _sendLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
             lockAcquired = true;
 
+            if (Volatile.Read(ref _disposeState) != 0)
+            {
+                PreviewDiagnostics.Info("PreviewHost", $"[IPC Send CANCELED] req=\"{reqId}\" msgType={message.Type} stage=disposed-after-lock hostPid={HostProcessId}");
+                return PreviewHostSendStatus.Disposed;
+            }
+
             if (linkedCts.IsCancellationRequested)
             {
-                PreviewDiagnostics.Info("PreviewHost", $"[IPC Send CANCELED] req=\"{reqId}\" msgType={message.Type} stage=after-lock-before-write hostPid={HostProcessId}");
-                return false;
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    PreviewDiagnostics.Info("PreviewHost", $"[IPC Send CANCELED] req=\"{reqId}\" msgType={message.Type} stage=after-lock-before-write hostPid={HostProcessId}");
+                    return PreviewHostSendStatus.CanceledBeforeLock;
+                }
+
+                if (timeoutCts is { IsCancellationRequested: true })
+                {
+                    PreviewDiagnostics.Error("PreviewHost", $"[IPC Send TIMEOUT] req=\"{reqId}\" msgType={message.Type} stage=after-lock-before-write timeoutMs={timeout!.Value.TotalMilliseconds:F0} hostPid={HostProcessId}");
+                    return PreviewHostSendStatus.TimedOutBeforeLock;
+                }
+
+                return PreviewHostSendStatus.Disposed;
             }
 
             if (_writer is null || !IsConnected)
             {
                 PreviewDiagnostics.Error("PreviewHost", $"[IPC Send SKIPPED] req=\"{reqId}\" msgType={message.Type} reason=\"disconnected-before-write\" hostPid={HostProcessId}");
-                return false;
+                return PreviewHostSendStatus.Disconnected;
             }
 
             writeStarted = true;
             await _writer.WriteLineAsync(json.AsMemory(), linkedCts.Token).ConfigureAwait(false);
             await _writer.FlushAsync(linkedCts.Token).ConfigureAwait(false);
             PreviewDiagnostics.Info("PreviewHost", $"[IPC Send COMPLETE] req=\"{reqId}\" msgType={message.Type} hostPid={HostProcessId}");
-            return true;
+            return PreviewHostSendStatus.Sent;
         }
         catch (OperationCanceledException)
         {
-            PreviewDiagnostics.Info("PreviewHost", $"[IPC Send CANCELED] req=\"{reqId}\" msgType={message.Type} writeStarted={writeStarted} hostPid={HostProcessId}");
-            if (writeStarted && !_cts.IsCancellationRequested && cancellationToken.IsCancellationRequested)
+            if (Volatile.Read(ref _disposeState) != 0 || _cts.IsCancellationRequested)
             {
-                NotifyDisconnected("send-canceled-during-write");
+                PreviewDiagnostics.Info("PreviewHost", $"[IPC Send CANCELED] req=\"{reqId}\" msgType={message.Type} stage=host-disposed writeStarted={writeStarted} hostPid={HostProcessId}");
+                return PreviewHostSendStatus.Disposed;
             }
-            return false;
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                PreviewDiagnostics.Info("PreviewHost", $"[IPC Send CANCELED] req=\"{reqId}\" msgType={message.Type} writeStarted={writeStarted} hostPid={HostProcessId}");
+                if (writeStarted)
+                {
+                    NotifyDisconnected("send-canceled-during-write");
+                    return PreviewHostSendStatus.CanceledDuringWrite;
+                }
+
+                return PreviewHostSendStatus.CanceledBeforeLock;
+            }
+
+            if (timeoutCts is { IsCancellationRequested: true })
+            {
+                PreviewDiagnostics.Error("PreviewHost", $"[IPC Send TIMEOUT] req=\"{reqId}\" msgType={message.Type} writeStarted={writeStarted} timeoutMs={timeout!.Value.TotalMilliseconds:F0} hostPid={HostProcessId}");
+                if (writeStarted)
+                {
+                    // Partial/stalled write compromises pipe framing integrity; trigger recovery on next load.
+                    NotifyDisconnected("send-timed-out-during-write");
+                    return PreviewHostSendStatus.TimedOutDuringWrite;
+                }
+
+                // Timeout occurred only while waiting for _sendLock; do NOT tear down a healthy host.
+                return PreviewHostSendStatus.TimedOutBeforeLock;
+            }
+
+            return PreviewHostSendStatus.CanceledBeforeLock;
         }
-        catch (ObjectDisposedException) when (Volatile.Read(ref _disposeState) != 0 || cancellationToken.IsCancellationRequested)
+        catch (ObjectDisposedException) when (Volatile.Read(ref _disposeState) != 0)
         {
             PreviewDiagnostics.Info("PreviewHost", $"[IPC Send CANCELED] req=\"{reqId}\" msgType={message.Type} stage=disposed writeStarted={writeStarted} hostPid={HostProcessId}");
-            return false;
+            return PreviewHostSendStatus.Disposed;
+        }
+        catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested)
+        {
+            PreviewDiagnostics.Info("PreviewHost", $"[IPC Send CANCELED] req=\"{reqId}\" msgType={message.Type} stage=token-disposed writeStarted={writeStarted} hostPid={HostProcessId}");
+            return writeStarted ? PreviewHostSendStatus.CanceledDuringWrite : PreviewHostSendStatus.CanceledBeforeLock;
         }
         catch (Exception ex)
         {
             PreviewDiagnostics.Error("PreviewHost", $"[IPC Send EXCEPTION] req=\"{reqId}\" msgType={message.Type} hostPid={HostProcessId} msg=\"{ex.Message}\"");
             NotifyDisconnected($"send-exception:{ex.GetType().Name}");
-            return false;
+            return PreviewHostSendStatus.TransportError;
         }
         finally
         {
+            timeoutCts?.Dispose();
             if (lockAcquired)
             {
                 try { _sendLock.Release(); } catch (ObjectDisposedException) { }

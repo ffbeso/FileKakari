@@ -2134,6 +2134,7 @@ try
     });
 
     await PreviewHostRecoveryChecks.RunAllAsync(CheckAsync);
+    await PreviewHostAuxiliaryIpcChecks.RunAllAsync(CheckAsync);
     await Stage5PerformanceChecks.RunAllAsync(CheckAsync, fixtures);
 }
 catch (Exception ex)

@@ -1691,6 +1691,16 @@ public partial class MainWindow
             return _manager.UnloadPreviewAsync(paneId, requestId);
         }
 
+        public Task<PreviewHostSendStatus> SendUnloadPreviewDetailedAsync(string paneId, string requestId, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return Task.FromResult(PreviewHostSendStatus.Disposed);
+            }
+
+            return _manager.UnloadPreviewDetailedAsync(paneId, requestId, timeout, cancellationToken);
+        }
+
         public async Task DisposeAsync()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -1867,7 +1877,8 @@ public partial class MainWindow
                 baseRequestId: requestId,
                 effectiveRequestId: outcome.EffectiveRequestId,
                 generation: generation,
-                filePath: outcome.LoadedEvent?.FilePath ?? path);
+                filePath: outcome.LoadedEvent?.FilePath ?? path,
+                cancellationToken: cancellationToken);
             return true;
         }
 
@@ -1905,7 +1916,7 @@ public partial class MainWindow
         ReplacePreviewWithMessage(_text.Get("PreviewUnsupported"));
     }
 
-    private void SchedulePostLoadLayoutCorrection(string baseRequestId, string effectiveRequestId, int generation, string filePath)
+    private void SchedulePostLoadLayoutCorrection(string baseRequestId, string effectiveRequestId, int generation, string filePath, CancellationToken cancellationToken)
     {
         var loadedTimestamp = DateTime.Now;
         var hostSnapshot = _previewHostControl;
@@ -1923,7 +1934,8 @@ public partial class MainWindow
             var execTimestamp = DateTime.Now;
             var delayMs = (execTimestamp - loadedTimestamp).TotalMilliseconds;
 
-            if (!string.Equals(baseRequestId, _activePreviewRequestId, StringComparison.Ordinal)
+            if (cancellationToken.IsCancellationRequested
+                || !string.Equals(baseRequestId, _activePreviewRequestId, StringComparison.Ordinal)
                 || generation != _previewGeneration
                 || !IsPreviewPaneActuallyVisible
                 || !ReferenceEquals(hostSnapshot, _previewHostControl))
@@ -1939,30 +1951,46 @@ public partial class MainWindow
 
             if (IsExcelPreviewExtension(filePath) && ReferenceEquals(hostSnapshot, _previewHostControl))
             {
-                await CorrectExcelPreviewLayoutAsync(baseRequestId, effectiveRequestId, generation, hostSnapshot);
+                await CorrectExcelPreviewLayoutAsync(baseRequestId, effectiveRequestId, generation, hostSnapshot, cancellationToken);
             }
         }, System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
-    private async Task CorrectExcelPreviewLayoutAsync(string baseRequestId, string effectiveRequestId, int generation, PreviewHostControl host)
+    private async Task CorrectExcelPreviewLayoutAsync(string baseRequestId, string effectiveRequestId, int generation, PreviewHostControl host, CancellationToken cancellationToken)
     {
         // DoPreview returning does not mean Excel has finished laying out its children.
         // Give its message loop time to finish, then reproduce a real resize, twice at most.
         foreach (var delay in new[] { 250, 750 })
         {
-            await Task.Delay(delay);
-            if (generation != _previewGeneration || !string.Equals(baseRequestId, _activePreviewRequestId, StringComparison.Ordinal) ||
+            try
+            {
+                await Task.Delay(delay, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            if (cancellationToken.IsCancellationRequested ||
+                generation != _previewGeneration || !string.Equals(baseRequestId, _activePreviewRequestId, StringComparison.Ordinal) ||
                 !IsPreviewPaneActuallyVisible || !ReferenceEquals(host, _previewHostControl) ||
                 !host.IsAttached || !host.ProcessManager.IsConnected)
                 return;
-            try
+
+            var status = await host.ProcessManager.SendAuxiliaryMessageAsync(
+                new RefreshExcelLayoutCommand { RequestId = effectiveRequestId }).ConfigureAwait(true);
+            if (status != PreviewHostSendStatus.Sent)
             {
-                await host.ProcessManager.SendMessageAsync(new RefreshExcelLayoutCommand { RequestId = effectiveRequestId });
-            }
-            catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
-            {
-                PreviewDiagnostics.Error("PreviewHost", $"Excel layout correction failed requestId={effectiveRequestId}: {ex.Message}");
-                return;
+                PreviewDiagnostics.Error("PreviewHost", $"Excel layout correction did not complete requestId={effectiveRequestId} status={status}");
+                if (status is PreviewHostSendStatus.Disposed
+                    or PreviewHostSendStatus.Disconnected
+                    or PreviewHostSendStatus.TransportError
+                    or PreviewHostSendStatus.TimedOutDuringWrite
+                    or PreviewHostSendStatus.CanceledBeforeLock
+                    or PreviewHostSendStatus.CanceledDuringWrite)
+                {
+                    return;
+                }
             }
         }
     }

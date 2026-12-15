@@ -19,6 +19,15 @@ public interface IPreviewHostInstance
     Task<bool> EnsureAttachedAsync(string requestId, TimeSpan timeout, CancellationToken cancellationToken);
     Task<bool> SendLoadPreviewAsync(string paneId, string filePath, string clsid, int widthPx, int heightPx, string requestId, CancellationToken cancellationToken = default);
     Task<bool> SendUnloadPreviewAsync(string paneId, string requestId);
+    Task<PreviewHostSendStatus> SendUnloadPreviewDetailedAsync(string paneId, string requestId, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+        => SendUnloadPreviewFallbackAsync(paneId, requestId);
+
+    private async Task<PreviewHostSendStatus> SendUnloadPreviewFallbackAsync(string paneId, string requestId)
+    {
+        var sent = await SendUnloadPreviewAsync(paneId, requestId).ConfigureAwait(false);
+        return sent ? PreviewHostSendStatus.Sent : PreviewHostSendStatus.Disconnected;
+    }
+
     Task DisposeAsync();
 }
 
@@ -124,7 +133,11 @@ public sealed class PreviewHostSessionCoordinator
         }
     }
 
-    public async Task<bool> UnloadPreviewAsync(string paneId, string requestId = "")
+    public async Task<bool> UnloadPreviewAsync(
+        string paneId,
+        string requestId = "",
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
     {
         CancelActiveAttempt("unload-preview");
         var host = Volatile.Read(ref _currentHost);
@@ -133,7 +146,31 @@ public sealed class PreviewHostSessionCoordinator
             return false;
         }
 
-        return await host.SendUnloadPreviewAsync(paneId, requestId).ConfigureAwait(false);
+        var status = await host.SendUnloadPreviewDetailedAsync(
+            paneId,
+            requestId,
+            timeout ?? PreviewHostProcessManager.DefaultAuxiliarySendTimeout,
+            cancellationToken).ConfigureAwait(false);
+
+        if (status == PreviewHostSendStatus.Sent)
+        {
+            return true;
+        }
+
+        PreviewDiagnostics.Error(
+            "PreviewHost",
+            $"[Coordinator] UnloadPreview did not complete req=\"{requestId}\" hostPid={host.HostProcessId} status={status}");
+
+        // Only invalidate the host when pipe framing/connection integrity is lost so locked file handles
+        // held by an unresponsive/broken PreviewHost process are released; never restart on pre-lock timeout/cancel.
+        if (status is PreviewHostSendStatus.TimedOutDuringWrite
+            or PreviewHostSendStatus.CanceledDuringWrite
+            or PreviewHostSendStatus.TransportError)
+        {
+            await InvalidateHostAsync(host, $"unload-failed:{status}").ConfigureAwait(false);
+        }
+
+        return false;
     }
 
     public async Task<PreviewHostLoadOutcome> ExecuteLoadAsync(

@@ -290,6 +290,7 @@ public sealed class PreviewHostSessionCoordinator
                         if (_disposed
                             || cancellationToken.IsCancellationRequested
                             || !request.IsStillValid()
+                            || pending.IsCompleted
                             || pending.Task.IsCompleted
                             || !IsCurrentActiveAttempt(pending))
                         {
@@ -777,6 +778,7 @@ public sealed class PreviewHostSessionCoordinator
         private readonly TaskCompletionSource<AttemptResult> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly CancellationTokenSource _sendCts;
         private readonly object _sendCtsLock = new();
+        private int _completed;
         private bool _sendCtsDisposed;
 
         public PendingAttempt(
@@ -801,21 +803,29 @@ public sealed class PreviewHostSessionCoordinator
         public string RequestId { get; }
         public int Generation { get; }
         public int AttemptNumber { get; }
+        public bool IsCompleted => Volatile.Read(ref _completed) != 0;
         public Task<AttemptResult> Task => _tcs.Task;
         public CancellationToken SendCancellationToken => _sendCts.Token;
 
         public bool TryComplete(AttemptResult result)
         {
-            if (!_tcs.TrySetResult(result))
+            if (Interlocked.CompareExchange(ref _completed, 1, 0) != 0)
             {
                 return false;
             }
 
-            // Immediately cancel any waiting IPC send for this attempt on cancellation or host fault,
-            // without depending on whether the caller's CancellationToken has been cancelled.
-            if (result.Kind is AttemptResultKind.Cancelled or AttemptResultKind.HostFault)
+            try
             {
-                CancelSend();
+                // Cancel any waiting IPC send BEFORE signalling _tcs so continuations
+                // cannot run Dispose() before _sendCts.Cancel() executes.
+                if (result.Kind is AttemptResultKind.Cancelled or AttemptResultKind.HostFault)
+                {
+                    CancelSend();
+                }
+            }
+            finally
+            {
+                _tcs.TrySetResult(result);
             }
 
             return true;

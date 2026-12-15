@@ -30,6 +30,7 @@ internal static class PreviewHostRecoveryChecks
         await checkAsync("preview-host-attach-hang-times-out-and-recovers", VerifyAttachHangTimesOutAndRecoversAsync);
         await checkAsync("preview-host-process-manager-send-lock-timeout", VerifyProcessManagerSendLockTimeoutAsync);
         await checkAsync("preview-host-cancel-active-attempt-cancels-pending-send", VerifyCancelActiveAttemptCancelsPendingSendOnRealPipeAsync);
+        await checkAsync("preview-host-cancel-dispose-race-repeated", VerifyCancelDisposeRaceRepeatedAsync);
     }
 
     private static async Task VerifyLoadTimeoutRecoveryAsync()
@@ -923,6 +924,145 @@ internal static class PreviewHostRecoveryChecks
                 "UnloadPreview command was not received by server.");
             Require(factory.CreatedCount == 1 && factory.CurrentManager!.IsConnected,
                 "Case 3 caused unexpected host disconnect or restart.");
+        }
+        finally
+        {
+            stopServerCts.Cancel();
+            await coordinator.DisposeAsync();
+            await serverTask;
+            stopServerCts.Dispose();
+        }
+    }
+
+    private static async Task VerifyCancelDisposeRaceRepeatedAsync()
+    {
+        var iterations = 200;
+        if (int.TryParse(Environment.GetEnvironmentVariable("FILEKAKARI_PREVIEW_STRESS_ITERATIONS"), out var configured) && configured > 0)
+        {
+            iterations = configured;
+        }
+
+        var pipeName = $"FileKakari.TestCancelDisposeRace.{Guid.NewGuid():N}";
+        var leakedLoadCount = 0;
+        var leakedSample = new ConcurrentQueue<string>();
+        var sentinelReceivedTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopServerCts = new CancellationTokenSource();
+
+        var serverPipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                await serverPipe.WaitForConnectionAsync(stopServerCts.Token);
+                using var reader = new StreamReader(serverPipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 1024, leaveOpen: true);
+                using var writer = new StreamWriter(serverPipe, new UTF8Encoding(false), bufferSize: 1024, leaveOpen: true);
+
+                var initLine = await reader.ReadLineAsync(stopServerCts.Token);
+                if (initLine is null) return;
+
+                await writer.WriteLineAsync(JsonSerializer.Serialize(new ReadyEvent { ProtocolVersion = 1, HostProcessId = 7171 }));
+                await writer.FlushAsync();
+
+                while (!stopServerCts.IsCancellationRequested && serverPipe.IsConnected)
+                {
+                    var line = await reader.ReadLineAsync(stopServerCts.Token);
+                    if (line is null) break;
+
+                    using var doc = JsonDocument.Parse(line);
+                    var type = doc.RootElement.GetProperty("type").GetString();
+                    var reqId = doc.RootElement.TryGetProperty("requestId", out var r) ? r.GetString() ?? "" : "";
+
+                    if (type == "LoadPreview")
+                    {
+                        var filePath = doc.RootElement.GetProperty("filePath").GetString() ?? "";
+                        if (reqId.StartsWith("req-race-", StringComparison.Ordinal))
+                        {
+                            Interlocked.Increment(ref leakedLoadCount);
+                            if (leakedSample.Count < 10)
+                            {
+                                leakedSample.Enqueue(reqId);
+                            }
+                        }
+
+                        await writer.WriteLineAsync(JsonSerializer.Serialize(new PreviewLoadedEvent
+                        {
+                            RequestId = reqId,
+                            PaneId = "primary",
+                            FilePath = filePath,
+                            ElapsedMs = 1
+                        }));
+                        await writer.FlushAsync();
+
+                        if (reqId == "req-sentinel-flush")
+                        {
+                            sentinelReceivedTcs.TrySetResult(reqId);
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+            finally
+            {
+                serverPipe.Dispose();
+            }
+        });
+
+        var factory = new RealPipePreviewHostFactory(pipeName, "token-cancel-dispose-race");
+        var coordinator = new PreviewHostSessionCoordinator(
+            factory,
+            attachTimeout: TimeSpan.FromSeconds(1),
+            defaultLoadTimeout: TimeSpan.FromSeconds(5),
+            officeLoadTimeout: TimeSpan.FromSeconds(5),
+            maxAutoRetries: 1);
+
+        try
+        {
+            var warmup = await coordinator.ExecuteLoadAsync(
+                CreateRequest("req-warmup-race", 1, @"C:\dummy\warmup.xlsx", () => true),
+                CancellationToken.None);
+            Require(warmup.Status == PreviewHostLoadStatus.Loaded, $"Warmup failed: {warmup.Status} ({warmup.Reason}).");
+            Require(factory.CreatedCount == 1 && factory.CurrentManager is not null, "Expected single real-pipe host.");
+
+            var sendLock = (SemaphoreSlim)typeof(PreviewHostProcessManager).GetField("_sendLock", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(factory.CurrentManager)!;
+            var sw = Stopwatch.StartNew();
+
+            await sendLock.WaitAsync();
+            try
+            {
+                for (var i = 0; i < iterations; i++)
+                {
+                    var reqId = $"req-race-{i}";
+                    var loadTask = coordinator.ExecuteLoadAsync(
+                        CreateRequest(reqId, i + 2, @"C:\dummy\race.xlsx", () => true),
+                        CancellationToken.None);
+
+                    coordinator.CancelActiveAttempt("stress-cancel");
+                    var outcome = await loadTask.WaitAsync(TimeSpan.FromSeconds(2));
+                    Require(outcome.Status == PreviewHostLoadStatus.Cancelled,
+                        $"Iteration {i} expected Cancelled, got {outcome.Status} ({outcome.Reason}).");
+                }
+            }
+            finally
+            {
+                sendLock.Release();
+            }
+
+            // Send a sentinel LoadPreview to flush any queued pipe writes on the same connection.
+            var sentinelOutcome = await coordinator.ExecuteLoadAsync(
+                CreateRequest("req-sentinel-flush", iterations + 10, @"C:\dummy\sentinel.xlsx", () => true),
+                CancellationToken.None);
+            Require(sentinelOutcome.Status == PreviewHostLoadStatus.Loaded, $"Sentinel load failed: {sentinelOutcome.Status}.");
+            await sentinelReceivedTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            sw.Stop();
+
+            var leaked = Volatile.Read(ref leakedLoadCount);
+            Require(leaked == 0,
+                $"Leaked {leaked} cancelled LoadPreview request(s) across {iterations} iterations. Sample={string.Join(",", leakedSample)}");
+            Require(factory.CreatedCount == 1 && factory.CurrentManager!.IsConnected,
+                $"Host unexpectedly restarted or disconnected during {iterations}-iteration stress test (hosts={factory.CreatedCount}).");
+            Console.WriteLine($"[CancelDisposeRace] iterations={iterations} leaked=0 elapsedMs={sw.ElapsedMilliseconds}");
         }
         finally
         {

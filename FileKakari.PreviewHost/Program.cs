@@ -9,6 +9,9 @@ internal readonly record struct StaLoopStats(long WaitWakeupCount);
 
 internal static class Program
 {
+    internal const int MaxWin32MessagesPerIteration = 64;
+    internal const int MaxStaActionsPerIteration = 64;
+
     [STAThread]
     private static void Main(string[] args)
     {
@@ -96,8 +99,11 @@ internal static class Program
 
             while (server.ShutdownState != 2)
             {
-                while (NativeMethods.PeekMessage(out var msg, IntPtr.Zero, 0, 0, NativeMethods.PM_REMOVE))
+                var win32Processed = 0;
+                while (win32Processed < MaxWin32MessagesPerIteration
+                    && NativeMethods.PeekMessage(out var msg, IntPtr.Zero, 0, 0, NativeMethods.PM_REMOVE))
                 {
+                    win32Processed++;
                     if (msg.message == NativeMethods.WM_QUIT)
                     {
                         server.RequestShutdown();
@@ -113,15 +119,18 @@ internal static class Program
                     server.RequestShutdown();
                 }
 
-                server.ProcessPendingStaActions();
+                var staBatchLimit = server.ShutdownState == 1 ? int.MaxValue : MaxStaActionsPerIteration;
+                server.ProcessPendingStaActions(staBatchLimit);
 
                 if (server.ShutdownState == 2)
                 {
                     break;
                 }
 
-                // Re-check pending work right before waiting so work queued during drain never waits.
-                if (server.HasPendingStaActions || (serverTask.IsCompleted && server.ShutdownState == 0))
+                // Re-check pending work right before waiting so leftover Win32 messages or STA actions continue immediately.
+                if (win32Processed >= MaxWin32MessagesPerIteration
+                    || server.HasPendingStaActions
+                    || (serverTask.IsCompleted && server.ShutdownState == 0))
                 {
                     continue;
                 }

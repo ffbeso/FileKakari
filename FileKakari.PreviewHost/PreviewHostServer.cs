@@ -65,15 +65,17 @@ public sealed class PreviewHostServer : IDisposable
         _staThreadId = threadId;
     }
 
-    public void ProcessPendingStaActions()
+    public int ProcessPendingStaActions(int maxActions = int.MaxValue)
     {
-        while (_staActionQueue.TryDequeue(out var item))
+        var processed = 0;
+        while (processed < maxActions && _staActionQueue.TryDequeue(out var item))
         {
             if (Volatile.Read(ref _shutdownState) == 2)
             {
                 break;
             }
 
+            processed++;
             try
             {
                 using var dpiContext = new WindowDpiContext(_hostHwnd);
@@ -88,6 +90,8 @@ public sealed class PreviewHostServer : IDisposable
                 });
             }
         }
+
+        return processed;
     }
 
     internal void EnqueueStaAction(Action action, string requestId = "")

@@ -40,6 +40,7 @@ internal static class PreviewHostRecoveryChecks
         await checkAsync("preview-host-sta-burst-ipc-ordering-and-no-drops", VerifyStaBurstOrderingAndNoDropsAsync);
         await checkAsync("preview-host-sta-shutdown-lifecycle-and-wm-quit", VerifyStaShutdownLifecycleAndWmQuitAsync);
         await checkAsync("preview-host-sta-exits-on-server-disconnect-and-fault", VerifyStaExitsOnServerDisconnectAndFaultAsync);
+        await checkAsync("preview-host-sta-fairness-win32-flood-and-sta-storm", VerifyStaFairnessUnderContinuousLoadAsync);
     }
 
     private static async Task VerifyLoadTimeoutRecoveryAsync()
@@ -2018,6 +2019,214 @@ internal static class PreviewHostRecoveryChecks
             Require(server.ShutdownState == 2, $"Real-pipe disconnect left unexpected ShutdownState={server.ShutdownState}.");
         }
     }
+
+    private static Task VerifyStaFairnessUnderContinuousLoadAsync()
+    {
+        // Test 1: Continuous Win32 message flood must NOT starve STA actions or Shutdown.
+        // We create a message-only window on the STA thread whose WndProc re-posts WM_APP+1
+        // until the STA action executes (bounded safety cap so pre-fix reproduction terminates cleanly for reporting).
+        {
+            using var server = new PreviewHostServer($"test-sta-win32-flood-{Guid.NewGuid():N}", Process.GetCurrentProcess().Id, "token");
+            var serverTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var loopReady = new ManualResetEventSlim(false);
+            using var staActionExecuted = new ManualResetEventSlim(false);
+
+            const uint WM_FLOOD = FileKakari.PreviewHost.NativeMethods.WM_APP + 1;
+            const int SafetyFloodCap = 500;
+            var win32Handled = 0;
+            var win32HandledWhenStaRan = -1;
+            var staRan = 0;
+            IntPtr msgHwnd = IntPtr.Zero;
+
+            FileKakari.PreviewHost.NativeMethods.WndProcDelegate? wndProc = null;
+            wndProc = (hWnd, msg, wParam, lParam) =>
+            {
+                if (msg == WM_FLOOD)
+                {
+                    var count = Interlocked.Increment(ref win32Handled);
+                    // Continuously feed new Win32 messages while STA action has not yet run (up to safety cap).
+                    if (Volatile.Read(ref staRan) == 0 && count < SafetyFloodCap)
+                    {
+                        PostMessage(hWnd, WM_FLOOD, IntPtr.Zero, IntPtr.Zero);
+                    }
+                    return IntPtr.Zero;
+                }
+                return FileKakari.PreviewHost.NativeMethods.DefWindowProc(hWnd, msg, wParam, lParam);
+            };
+
+            var staThread = new Thread(() =>
+            {
+                server.SetStaThreadId(FileKakari.PreviewHost.NativeMethods.GetCurrentThreadId());
+                var className = $"FileKakari_FairnessTest_{Guid.NewGuid():N}";
+                var hInst = FileKakari.PreviewHost.NativeMethods.GetModuleHandle(null);
+                var wc = new FileKakari.PreviewHost.NativeMethods.WNDCLASSEX
+                {
+                    cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<FileKakari.PreviewHost.NativeMethods.WNDCLASSEX>(),
+                    lpfnWndProc = wndProc,
+                    hInstance = hInst,
+                    lpszClassName = className
+                };
+                FileKakari.PreviewHost.NativeMethods.RegisterClassEx(ref wc);
+                msgHwnd = FileKakari.PreviewHost.NativeMethods.CreateWindowEx(
+                    0, className, "", 0, 0, 0, 0, 0, new IntPtr(-3) /* HWND_MESSAGE */, IntPtr.Zero, hInst, IntPtr.Zero);
+
+                try
+                {
+                    FileKakari.PreviewHost.Program.RunMessageLoop(server, serverTcs.Task, () => loopReady.Set());
+                }
+                finally
+                {
+                    if (msgHwnd != IntPtr.Zero)
+                    {
+                        FileKakari.PreviewHost.NativeMethods.DestroyWindow(msgHwnd);
+                    }
+                }
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.IsBackground = true;
+            staThread.Start();
+
+            Require(loopReady.Wait(TimeSpan.FromSeconds(2)) && msgHwnd != IntPtr.Zero, "Win32 flood test window/loop did not start.");
+
+            // Kick off a continuous Win32 message storm (seed multiple queued messages) and enqueue an STA action.
+            for (var i = 0; i < 8; i++)
+            {
+                PostMessage(msgHwnd, WM_FLOOD, IntPtr.Zero, IntPtr.Zero);
+            }
+            server.EnqueueStaAction(() =>
+            {
+                win32HandledWhenStaRan = Volatile.Read(ref win32Handled);
+                Volatile.Write(ref staRan, 1);
+                staActionExecuted.Set();
+                server.RequestShutdown();
+            }, "sta-under-win32-flood");
+
+            Require(staActionExecuted.Wait(TimeSpan.FromSeconds(2)), "STA action did not execute during Win32 message flood.");
+            Require(staThread.Join(TimeSpan.FromSeconds(2)), "STA loop did not exit after Shutdown under Win32 flood.");
+            GC.KeepAlive(wndProc);
+
+            Console.WriteLine($"[StaFairnessWin32Flood] win32HandledBeforeStaAction={win32HandledWhenStaRan} totalWin32Handled={win32Handled}");
+            // With 64-message batch fairness, STA action must run well before the 500-message flood cap (at <= 64 + initial seed margin).
+            Require(win32HandledWhenStaRan <= 128,
+                $"STA action was starved by continuous Win32 messages (win32HandledWhenStaRan={win32HandledWhenStaRan}, cap={SafetyFloodCap}).");
+            Require(server.ShutdownState == 2, $"Shutdown did not complete cleanly under Win32 flood (state={server.ShutdownState}).");
+        }
+
+        // Test 2: Continuous self-re-enqueuing STA action storm must NOT starve WM_QUIT processing.
+        {
+            using var server = new PreviewHostServer($"test-sta-storm-wmquit-{Guid.NewGuid():N}", Process.GetCurrentProcess().Id, "token");
+            var serverTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var loopReady = new ManualResetEventSlim(false);
+            using var stormStarted = new ManualResetEventSlim(false);
+
+            const int SafetyStormCap = 500;
+            uint staWin32Tid = 0;
+            var staStormCount = 0;
+            var wmQuitPostedAtCount = -1;
+
+            var staThread = new Thread(() =>
+            {
+                staWin32Tid = FileKakari.PreviewHost.NativeMethods.GetCurrentThreadId();
+                server.SetStaThreadId(staWin32Tid);
+                FileKakari.PreviewHost.Program.RunMessageLoop(server, serverTcs.Task, () => loopReady.Set());
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.IsBackground = true;
+            staThread.Start();
+
+            Require(loopReady.Wait(TimeSpan.FromSeconds(2)), "STA storm test loop did not start.");
+
+            Action? reEnqueueAction = null;
+            reEnqueueAction = () =>
+            {
+                var c = Interlocked.Increment(ref staStormCount);
+                if (c == 1)
+                {
+                    stormStarted.Set();
+                }
+                if (c < SafetyStormCap && server.ShutdownState == 0)
+                {
+                    server.EnqueueStaAction(reEnqueueAction!, $"storm-{c}");
+                }
+            };
+
+            // Seed initial burst and let it continuously self-re-enqueue while posting WM_QUIT immediately.
+            server.EnqueueStaAction(reEnqueueAction, "storm-0");
+            Require(stormStarted.Wait(TimeSpan.FromSeconds(2)), "STA storm did not start.");
+
+            wmQuitPostedAtCount = Volatile.Read(ref staStormCount);
+            var posted = FileKakari.PreviewHost.NativeMethods.PostThreadMessage(
+                staWin32Tid,
+                FileKakari.PreviewHost.NativeMethods.WM_QUIT,
+                IntPtr.Zero,
+                IntPtr.Zero);
+            Require(posted, "PostThreadMessage(WM_QUIT) failed during STA storm.");
+
+            Require(staThread.Join(TimeSpan.FromSeconds(2)), "STA loop did not exit on WM_QUIT during STA storm.");
+            var totalStormRan = Volatile.Read(ref staStormCount);
+            Console.WriteLine($"[StaFairnessWmQuit] wmQuitPostedAt={wmQuitPostedAtCount} totalStormActionsRan={totalStormRan} shutdownState={server.ShutdownState}");
+
+            // With 64-action batch fairness, WM_QUIT must be processed after at most ~1-2 batches (well below SafetyStormCap=500!).
+            Require(totalStormRan < SafetyStormCap,
+                $"WM_QUIT was starved by continuous STA actions (ran all {totalStormRan} actions up to cap={SafetyStormCap} before checking WM_QUIT!).");
+            Require(server.ShutdownState == 2, $"Shutdown did not complete cleanly on WM_QUIT during STA storm (state={server.ShutdownState}).");
+        }
+
+        // Test 3: Continuous batch exceeding 64-item limit (e.g., 400 items) preserves exact FIFO order with zero drops.
+        {
+            using var server = new PreviewHostServer($"test-sta-batch-order-{Guid.NewGuid():N}", Process.GetCurrentProcess().Id, "token");
+            var serverTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var loopReady = new ManualResetEventSlim(false);
+            using var allDone = new ManualResetEventSlim(false);
+            const int TotalItems = 400;
+            var results = new List<int>(TotalItems);
+            var allSta = true;
+            var staManagedId = 0;
+
+            var staThread = new Thread(() =>
+            {
+                staManagedId = Environment.CurrentManagedThreadId;
+                server.SetStaThreadId(FileKakari.PreviewHost.NativeMethods.GetCurrentThreadId());
+                FileKakari.PreviewHost.Program.RunMessageLoop(server, serverTcs.Task, () => loopReady.Set());
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.IsBackground = true;
+            staThread.Start();
+
+            Require(loopReady.Wait(TimeSpan.FromSeconds(2)), "Batch order STA loop did not start.");
+
+            for (var i = 0; i < TotalItems; i++)
+            {
+                var seq = i;
+                server.EnqueueStaAction(() =>
+                {
+                    if (Environment.CurrentManagedThreadId != staManagedId
+                        || Thread.CurrentThread.GetApartmentState() != ApartmentState.STA)
+                    {
+                        allSta = false;
+                    }
+                    results.Add(seq);
+                    if (seq == TotalItems - 1) allDone.Set();
+                }, $"batch-{seq}");
+            }
+
+            Require(allDone.Wait(TimeSpan.FromSeconds(2)), "400-item STA batch did not complete in time.");
+            server.RequestShutdown();
+            Require(staThread.Join(TimeSpan.FromSeconds(2)), "Batch order STA loop did not exit.");
+            Require(allSta && results.Count == TotalItems && server.ShutdownState == 2,
+                $"400-item batch failed invariants (allSta={allSta}, count={results.Count}, shutdown={server.ShutdownState}).");
+            for (var i = 0; i < TotalItems; i++)
+            {
+                Require(results[i] == i, $"Batch FIFO order mismatch at {i}: got {results[i]}.");
+            }
+        }
+
+        return Task.CompletedTask;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
     private enum LoadBehaviorResult
     {

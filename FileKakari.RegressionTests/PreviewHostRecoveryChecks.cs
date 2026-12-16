@@ -36,6 +36,10 @@ internal static class PreviewHostRecoveryChecks
         await checkAsync("preview-host-attach-process-error-respects-retry-limit", VerifyAttachProcessErrorRespectsRetryLimitAsync);
         await checkAsync("preview-host-attach-process-error-cancel-race-recovers", VerifyAttachProcessErrorCancelRaceRecoversAsync);
         await checkAsync("preview-host-server-attach-error-includes-request-id", VerifyPreviewHostServerAttachErrorCarriesRequestIdAsync);
+        await checkAsync("preview-host-sta-event-driven-idle-and-latency", VerifyStaEventDrivenIdleAndLatencyAsync);
+        await checkAsync("preview-host-sta-burst-ipc-ordering-and-no-drops", VerifyStaBurstOrderingAndNoDropsAsync);
+        await checkAsync("preview-host-sta-shutdown-lifecycle-and-wm-quit", VerifyStaShutdownLifecycleAndWmQuitAsync);
+        await checkAsync("preview-host-sta-exits-on-server-disconnect-and-fault", VerifyStaExitsOnServerDisconnectAndFaultAsync);
     }
 
     private static async Task VerifyLoadTimeoutRecoveryAsync()
@@ -1624,6 +1628,395 @@ internal static class PreviewHostRecoveryChecks
         Require(evt is not null && evt.Type == "ProcessError", $"Expected ProcessError event, got '{line}'.");
         Require(string.Equals(evt!.RequestId, "req-attach-win32-fail", StringComparison.Ordinal),
             $"PreviewHostServer Attach ProcessError lost RequestId! Expected 'req-attach-win32-fail', got '{evt.RequestId}'. Line={line}");
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentThread();
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern bool GetThreadTimes(IntPtr hThread, out long ct, out long et, out long kt, out long ut);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern bool QueryThreadCycleTime(IntPtr hThread, out ulong cycleTime);
+
+    private static async Task VerifyStaEventDrivenIdleAndLatencyAsync()
+    {
+        using var server = new PreviewHostServer($"test-sta-idle-{Guid.NewGuid():N}", Process.GetCurrentProcess().Id, "token");
+        var serverTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var loopReady = new ManualResetEventSlim(false);
+        StaLoopStats stats = default;
+        ulong cyclesBeforeIdle = 0;
+        ulong cyclesAfterIdle = 0;
+        long cpuTicksBeforeIdle = 0;
+        long cpuTicksAfterIdle = 0;
+        IntPtr staThreadPseudoHandle = IntPtr.Zero;
+
+        var staThread = new Thread(() =>
+        {
+            server.SetStaThreadId(FileKakari.PreviewHost.NativeMethods.GetCurrentThreadId());
+            staThreadPseudoHandle = GetCurrentThread();
+            stats = FileKakari.PreviewHost.Program.RunMessageLoop(server, serverTcs.Task, () => loopReady.Set());
+        });
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.IsBackground = true;
+        staThread.Start();
+
+        Require(loopReady.Wait(TimeSpan.FromSeconds(2)), "STA message loop did not start in time.");
+
+        // Capture thread CPU / cycles right before 1000ms idle period (on the STA thread itself).
+        using var snap1 = new ManualResetEventSlim(false);
+        server.EnqueueStaAction(() =>
+        {
+            QueryThreadCycleTime(GetCurrentThread(), out cyclesBeforeIdle);
+            GetThreadTimes(GetCurrentThread(), out _, out _, out var k, out var u);
+            cpuTicksBeforeIdle = k + u;
+            snap1.Set();
+        });
+        Require(snap1.Wait(TimeSpan.FromSeconds(2)), "Initial STA snapshot did not execute.");
+
+        // 1000ms pure idle: event-driven loop should remain blocked in MsgWaitForMultipleObjectsEx with 0 periodic wakeups.
+        await Task.Delay(1000);
+
+        using var snap2 = new ManualResetEventSlim(false);
+        server.EnqueueStaAction(() =>
+        {
+            QueryThreadCycleTime(GetCurrentThread(), out cyclesAfterIdle);
+            GetThreadTimes(GetCurrentThread(), out _, out _, out var k, out var u);
+            cpuTicksAfterIdle = k + u;
+            snap2.Set();
+        });
+        Require(snap2.Wait(TimeSpan.FromSeconds(2)), "Post-idle STA snapshot did not execute.");
+
+        // Measure 30 unaligned STA enqueue-to-start latencies (same 3.5ms spin offset as pre-fix baseline).
+        var latenciesMs = new double[30];
+        using var actionDone = new ManualResetEventSlim(false);
+        for (var i = 0; i < latenciesMs.Length; i++)
+        {
+            var spinSw = Stopwatch.StartNew();
+            while (spinSw.Elapsed.TotalMilliseconds < 3.5)
+            {
+                Thread.SpinWait(50);
+            }
+
+            actionDone.Reset();
+            var idx = i;
+            var sw = Stopwatch.StartNew();
+            server.EnqueueStaAction(() =>
+            {
+                sw.Stop();
+                latenciesMs[idx] = sw.Elapsed.TotalMilliseconds;
+                actionDone.Set();
+            }, $"lat-{i}");
+            Require(actionDone.Wait(TimeSpan.FromSeconds(2)), $"Latency probe action {i} timed out.");
+        }
+
+        server.RequestShutdown();
+        Require(staThread.Join(TimeSpan.FromSeconds(2)), "STA thread did not exit after RequestShutdown.");
+        Require(server.ShutdownState == 2, $"Expected ShutdownState=2, got {server.ShutdownState}.");
+
+        Array.Sort(latenciesMs);
+        double sum = 0;
+        foreach (var v in latenciesMs) sum += v;
+        var avgMs = sum / latenciesMs.Length;
+        var p50Ms = latenciesMs[latenciesMs.Length / 2];
+        var p95Ms = latenciesMs[(int)(latenciesMs.Length * 0.95)];
+        var maxMs = latenciesMs[^1];
+        var idleCpuMs = (cpuTicksAfterIdle - cpuTicksBeforeIdle) / 10000.0;
+        var idleCycles = cyclesAfterIdle >= cyclesBeforeIdle ? cyclesAfterIdle - cyclesBeforeIdle : 0UL;
+
+        // Total wakeups across entire test (snap1 + snap2 + 30 latency actions + shutdown <= ~36; zero periodic 10ms polling wakeups!).
+        Console.WriteLine(
+            $"[StaEventLoopMetrics] totalWakeups={stats.WaitWakeupCount} idle1000msCpuMs={idleCpuMs:F3} idle1000msCycles={idleCycles} " +
+            $"latencyAvgMs={avgMs:F3} latencyP50Ms={p50Ms:F3} latencyP95Ms={p95Ms:F3} latencyMaxMs={maxMs:F3}");
+
+        // With 10ms polling, 1000ms idle alone produces ~63 wakeups plus ~33 during latency loop (~96+ total).
+        // With event-driven MsgWaitForMultipleObjectsEx, total wakeups must be close to the exact signal count (<= 45).
+        Require(stats.WaitWakeupCount <= 45,
+            $"STA loop woke up too many times ({stats.WaitWakeupCount}); periodic polling may still be active.");
+        Require(avgMs < 2.0,
+            $"Event-driven STA enqueue-to-start latency was too high (avg={avgMs:F3}ms, max={maxMs:F3}ms).");
+    }
+
+    private static Task VerifyStaBurstOrderingAndNoDropsAsync()
+    {
+        using var server = new PreviewHostServer($"test-sta-burst-{Guid.NewGuid():N}", Process.GetCurrentProcess().Id, "token");
+        var serverTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var loopReady = new ManualResetEventSlim(false);
+        var executed = new List<int>(300);
+        var allOnSta = true;
+        var staThreadManagedId = 0;
+        using var burst1Done = new ManualResetEventSlim(false);
+        using var burst2Done = new ManualResetEventSlim(false);
+
+        var staThread = new Thread(() =>
+        {
+            staThreadManagedId = Environment.CurrentManagedThreadId;
+            server.SetStaThreadId(FileKakari.PreviewHost.NativeMethods.GetCurrentThreadId());
+            FileKakari.PreviewHost.Program.RunMessageLoop(server, serverTcs.Task, () => loopReady.Set());
+        });
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.IsBackground = true;
+        staThread.Start();
+
+        Require(loopReady.Wait(TimeSpan.FromSeconds(2)), "STA burst test loop did not start.");
+
+        // Burst 1: 150 rapid consecutive actions.
+        for (var i = 0; i < 150; i++)
+        {
+            var seq = i;
+            server.EnqueueStaAction(() =>
+            {
+                if (Environment.CurrentManagedThreadId != staThreadManagedId
+                    || Thread.CurrentThread.GetApartmentState() != ApartmentState.STA)
+                {
+                    allOnSta = false;
+                }
+                executed.Add(seq);
+                if (seq == 149) burst1Done.Set();
+            }, $"burst-{seq}");
+        }
+        Require(burst1Done.Wait(TimeSpan.FromSeconds(2)), "Burst 1 did not complete in time.");
+
+        // Brief idle pause so STA returns to MsgWaitForMultipleObjectsEx, then Burst 2: 150 more rapid actions.
+        Thread.Sleep(25);
+        for (var i = 150; i < 300; i++)
+        {
+            var seq = i;
+            server.EnqueueStaAction(() =>
+            {
+                if (Environment.CurrentManagedThreadId != staThreadManagedId
+                    || Thread.CurrentThread.GetApartmentState() != ApartmentState.STA)
+                {
+                    allOnSta = false;
+                }
+                executed.Add(seq);
+                if (seq == 299) burst2Done.Set();
+            }, $"burst-{seq}");
+        }
+        Require(burst2Done.Wait(TimeSpan.FromSeconds(2)), "Burst 2 did not complete in time.");
+
+        server.RequestShutdown();
+        Require(staThread.Join(TimeSpan.FromSeconds(2)), "STA thread did not exit after burst test.");
+        Require(allOnSta, "One or more STA actions did not execute on the STA thread.");
+        Require(executed.Count == 300, $"Expected 300 executed STA actions, got {executed.Count}.");
+        for (var i = 0; i < 300; i++)
+        {
+            Require(executed[i] == i, $"STA action order mismatch at index {i}: expected {i}, got {executed[i]}.");
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private static Task VerifyStaShutdownLifecycleAndWmQuitAsync()
+    {
+        // Case 1: Startup-immediate shutdown (RequestShutdown called BEFORE RunMessageLoop begins).
+        {
+            using var server = new PreviewHostServer($"test-sta-shut-start-{Guid.NewGuid():N}", Process.GetCurrentProcess().Id, "token");
+            var serverTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            server.RequestShutdown();
+
+            StaLoopStats stats = default;
+            var staThread = new Thread(() =>
+            {
+                server.SetStaThreadId(FileKakari.PreviewHost.NativeMethods.GetCurrentThreadId());
+                stats = FileKakari.PreviewHost.Program.RunMessageLoop(server, serverTcs.Task);
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.IsBackground = true;
+            staThread.Start();
+
+            Require(staThread.Join(TimeSpan.FromSeconds(2)), "Startup-immediate shutdown did not exit STA loop.");
+            Require(server.ShutdownState == 2 && stats.WaitWakeupCount == 0,
+                $"Startup-immediate shutdown unexpected state (ShutdownState={server.ShutdownState}, wakeups={stats.WaitWakeupCount}).");
+        }
+
+        // Case 2: Shutdown while idle waiting in MsgWaitForMultipleObjectsEx.
+        {
+            using var server = new PreviewHostServer($"test-sta-shut-idle-{Guid.NewGuid():N}", Process.GetCurrentProcess().Id, "token");
+            var serverTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var loopReady = new ManualResetEventSlim(false);
+            var staThread = new Thread(() =>
+            {
+                server.SetStaThreadId(FileKakari.PreviewHost.NativeMethods.GetCurrentThreadId());
+                FileKakari.PreviewHost.Program.RunMessageLoop(server, serverTcs.Task, () => loopReady.Set());
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.IsBackground = true;
+            staThread.Start();
+
+            Require(loopReady.Wait(TimeSpan.FromSeconds(2)), "Idle-shutdown STA loop did not start.");
+            Thread.Sleep(50);
+
+            var sw = Stopwatch.StartNew();
+            server.RequestShutdown();
+            Require(staThread.Join(TimeSpan.FromSeconds(2)), "Idle shutdown did not exit STA loop.");
+            sw.Stop();
+            Require(server.ShutdownState == 2 && sw.ElapsedMilliseconds < 500,
+                $"Idle shutdown failed/slow (ShutdownState={server.ShutdownState}, elapsedMs={sw.ElapsedMilliseconds}).");
+        }
+
+        // Case 3: Shutdown requested while STA is actively executing a running action.
+        {
+            using var server = new PreviewHostServer($"test-sta-shut-busy-{Guid.NewGuid():N}", Process.GetCurrentProcess().Id, "token");
+            var serverTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var loopReady = new ManualResetEventSlim(false);
+            using var actionStarted = new ManualResetEventSlim(false);
+            using var releaseAction = new ManualResetEventSlim(false);
+            var actionFinished = false;
+
+            var staThread = new Thread(() =>
+            {
+                server.SetStaThreadId(FileKakari.PreviewHost.NativeMethods.GetCurrentThreadId());
+                FileKakari.PreviewHost.Program.RunMessageLoop(server, serverTcs.Task, () => loopReady.Set());
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.IsBackground = true;
+            staThread.Start();
+
+            Require(loopReady.Wait(TimeSpan.FromSeconds(2)), "Busy-shutdown STA loop did not start.");
+            server.EnqueueStaAction(() =>
+            {
+                actionStarted.Set();
+                releaseAction.Wait(TimeSpan.FromSeconds(2));
+                actionFinished = true;
+            }, "busy-action");
+
+            Require(actionStarted.Wait(TimeSpan.FromSeconds(2)), "Busy action did not start.");
+            server.RequestShutdown();
+            releaseAction.Set();
+            Require(staThread.Join(TimeSpan.FromSeconds(2)), "Busy shutdown did not exit STA loop.");
+            Require(actionFinished && server.ShutdownState == 2,
+                $"Busy shutdown state mismatch (actionFinished={actionFinished}, ShutdownState={server.ShutdownState}).");
+        }
+
+        // Case 4: WM_QUIT posted directly to STA thread while idle waiting.
+        {
+            using var server = new PreviewHostServer($"test-sta-wmquit-{Guid.NewGuid():N}", Process.GetCurrentProcess().Id, "token");
+            var serverTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var loopReady = new ManualResetEventSlim(false);
+            uint staWin32Tid = 0;
+
+            var staThread = new Thread(() =>
+            {
+                staWin32Tid = FileKakari.PreviewHost.NativeMethods.GetCurrentThreadId();
+                server.SetStaThreadId(staWin32Tid);
+                FileKakari.PreviewHost.Program.RunMessageLoop(server, serverTcs.Task, () => loopReady.Set());
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.IsBackground = true;
+            staThread.Start();
+
+            Require(loopReady.Wait(TimeSpan.FromSeconds(2)), "WM_QUIT STA loop did not start.");
+            Thread.Sleep(50);
+
+            var posted = FileKakari.PreviewHost.NativeMethods.PostThreadMessage(
+                staWin32Tid,
+                FileKakari.PreviewHost.NativeMethods.WM_QUIT,
+                IntPtr.Zero,
+                IntPtr.Zero);
+            Require(posted, "PostThreadMessage(WM_QUIT) failed — STA message queue was not initialized.");
+            Require(staThread.Join(TimeSpan.FromSeconds(2)), "WM_QUIT did not terminate STA loop.");
+            Require(server.ShutdownState == 2, $"WM_QUIT left unexpected ShutdownState={server.ShutdownState}.");
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private static async Task VerifyStaExitsOnServerDisconnectAndFaultAsync()
+    {
+        // Case 1: Server task completes normally (IPC disconnect) while STA is idle -> immediate exit.
+        {
+            using var server = new PreviewHostServer($"test-sta-disc-{Guid.NewGuid():N}", Process.GetCurrentProcess().Id, "token");
+            var serverTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var loopReady = new ManualResetEventSlim(false);
+
+            var staThread = new Thread(() =>
+            {
+                server.SetStaThreadId(FileKakari.PreviewHost.NativeMethods.GetCurrentThreadId());
+                FileKakari.PreviewHost.Program.RunMessageLoop(server, serverTcs.Task, () => loopReady.Set());
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.IsBackground = true;
+            staThread.Start();
+
+            Require(loopReady.Wait(TimeSpan.FromSeconds(2)), "Disconnect STA loop did not start.");
+            await Task.Delay(50);
+
+            var sw = Stopwatch.StartNew();
+            serverTcs.TrySetResult();
+            Require(staThread.Join(TimeSpan.FromSeconds(2)), "STA loop did not exit when serverTask completed.");
+            sw.Stop();
+            Require(server.ShutdownState == 2 && sw.ElapsedMilliseconds < 500,
+                $"Server disconnect exit failed/slow (ShutdownState={server.ShutdownState}, elapsedMs={sw.ElapsedMilliseconds}).");
+        }
+
+        // Case 2: Server task faults with an exception while STA is idle -> immediate clean exit (no hang).
+        {
+            using var server = new PreviewHostServer($"test-sta-fault-{Guid.NewGuid():N}", Process.GetCurrentProcess().Id, "token");
+            var serverTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var loopReady = new ManualResetEventSlim(false);
+
+            var staThread = new Thread(() =>
+            {
+                server.SetStaThreadId(FileKakari.PreviewHost.NativeMethods.GetCurrentThreadId());
+                FileKakari.PreviewHost.Program.RunMessageLoop(server, serverTcs.Task, () => loopReady.Set());
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.IsBackground = true;
+            staThread.Start();
+
+            Require(loopReady.Wait(TimeSpan.FromSeconds(2)), "Fault STA loop did not start.");
+            await Task.Delay(50);
+
+            serverTcs.TrySetException(new IOException("simulated server crash"));
+            Require(staThread.Join(TimeSpan.FromSeconds(2)), "STA loop hung when serverTask faulted.");
+            Require(server.ShutdownState == 2, $"Server fault left unexpected ShutdownState={server.ShutdownState}.");
+        }
+
+        // Case 3: Real NamedPipe disconnect stops reader task and terminates STA loop cleanly.
+        {
+            var pipeName = $"FileKakari.TestStaPipeDisc.{Guid.NewGuid():N}";
+            using var serverPipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            using var clientPipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            var waitConn = serverPipe.WaitForConnectionAsync();
+            await clientPipe.ConnectAsync(2000);
+            await waitConn;
+
+            using var server = new PreviewHostServer(pipeName, Process.GetCurrentProcess().Id, "token");
+            using var serverReader = new StreamReader(serverPipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 1024, leaveOpen: true);
+            using var loopReady = new ManualResetEventSlim(false);
+
+            var readLoopTask = Task.Run(async () =>
+            {
+                try
+                {
+                    while (await serverReader.ReadLineAsync() is not null) { }
+                }
+                catch (IOException) { }
+                finally
+                {
+                    server.RequestShutdown();
+                }
+            });
+
+            var staThread = new Thread(() =>
+            {
+                server.SetStaThreadId(FileKakari.PreviewHost.NativeMethods.GetCurrentThreadId());
+                FileKakari.PreviewHost.Program.RunMessageLoop(server, readLoopTask, () => loopReady.Set());
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.IsBackground = true;
+            staThread.Start();
+
+            Require(loopReady.Wait(TimeSpan.FromSeconds(2)), "Real-pipe disconnect STA loop did not start.");
+            await Task.Delay(40);
+
+            // Disconnect parent/client pipe -> reader receives EOF -> RequestShutdown -> STA exits immediately.
+            clientPipe.Dispose();
+            await readLoopTask.WaitAsync(TimeSpan.FromSeconds(2));
+            Require(staThread.Join(TimeSpan.FromSeconds(2)), "STA loop did not exit on real NamedPipe disconnect.");
+            Require(server.ShutdownState == 2, $"Real-pipe disconnect left unexpected ShutdownState={server.ShutdownState}.");
+        }
     }
 
     private enum LoadBehaviorResult

@@ -25,6 +25,9 @@ public sealed class PreviewHostServer : IDisposable
     private StreamWriter? _writer;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private readonly CancellationTokenSource _cts = new();
+    private readonly AutoResetEvent _wakeEvent = new(initialState: false);
+    private readonly object _wakeLock = new();
+    private bool _wakeEventDisposed;
     private int _disposeState;
 
     private readonly ConcurrentQueue<(Action Action, string RequestId)> _staActionQueue = new();
@@ -35,6 +38,8 @@ public sealed class PreviewHostServer : IDisposable
     private string _loadedRequestId = "";
 
     public int ShutdownState => Volatile.Read(ref _shutdownState);
+    internal WaitHandle WakeWaitHandle => _wakeEvent;
+    internal bool HasPendingStaActions => !_staActionQueue.IsEmpty;
 
     private IntPtr _hostHwnd = IntPtr.Zero;
     private IntPtr _parentHwnd = IntPtr.Zero;
@@ -64,6 +69,11 @@ public sealed class PreviewHostServer : IDisposable
     {
         while (_staActionQueue.TryDequeue(out var item))
         {
+            if (Volatile.Read(ref _shutdownState) == 2)
+            {
+                break;
+            }
+
             try
             {
                 using var dpiContext = new WindowDpiContext(_hostHwnd);
@@ -80,7 +90,7 @@ public sealed class PreviewHostServer : IDisposable
         }
     }
 
-    private void EnqueueStaAction(Action action, string requestId = "")
+    internal void EnqueueStaAction(Action action, string requestId = "")
     {
         if (Volatile.Read(ref _shutdownState) != 0)
         {
@@ -88,12 +98,24 @@ public sealed class PreviewHostServer : IDisposable
         }
 
         _staActionQueue.Enqueue((action, requestId));
-        if (_staThreadId != 0)
+        SignalWake();
+    }
+
+    internal void SignalWake()
+    {
+        lock (_wakeLock)
         {
-            if (!NativeMethods.PostThreadMessage(_staThreadId, NativeMethods.WM_APP, IntPtr.Zero, IntPtr.Zero))
+            if (_wakeEventDisposed)
             {
-                var err = Marshal.GetLastWin32Error();
-                Console.WriteLine($"[PreviewHost] PostThreadMessage failed Win32Error={err}");
+                return;
+            }
+
+            try
+            {
+                _wakeEvent.Set();
+            }
+            catch (ObjectDisposedException)
+            {
             }
         }
     }
@@ -102,6 +124,7 @@ public sealed class PreviewHostServer : IDisposable
     {
         if (Interlocked.CompareExchange(ref _shutdownState, 1, 0) != 0)
         {
+            SignalWake();
             return;
         }
 
@@ -124,10 +147,7 @@ public sealed class PreviewHostServer : IDisposable
             }
         }, ""));
 
-        if (_staThreadId != 0)
-        {
-            NativeMethods.PostThreadMessage(_staThreadId, NativeMethods.WM_APP, IntPtr.Zero, IntPtr.Zero);
-        }
+        SignalWake();
     }
 
 
@@ -659,6 +679,11 @@ public sealed class PreviewHostServer : IDisposable
 
         _sendLock.Dispose();
         _cts.Dispose();
+        lock (_wakeLock)
+        {
+            _wakeEventDisposed = true;
+            _wakeEvent.Dispose();
+        }
     }
 }
 

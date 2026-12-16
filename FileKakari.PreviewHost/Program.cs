@@ -1,8 +1,11 @@
 using System;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace FileKakari.PreviewHost;
+
+internal readonly record struct StaLoopStats(long WaitWakeupCount);
 
 internal static class Program
 {
@@ -13,7 +16,7 @@ internal static class Program
         try
         {
             if (!NativeMethods.SetProcessDpiAwarenessContext(NativeMethods.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
-                HostPerfLog.Write($"[DPI] Process default unchanged error={System.Runtime.InteropServices.Marshal.GetLastWin32Error()}");
+                HostPerfLog.Write($"[DPI] Process default unchanged error={Marshal.GetLastWin32Error()}");
         }
         catch
         {
@@ -46,38 +49,110 @@ internal static class Program
             return;
         }
 
+        // Ensure the STA thread's Win32 message queue exists before exposing its thread ID or starting background IPC.
+        NativeMethods.PeekMessage(out _, IntPtr.Zero, 0, 0, NativeMethods.PM_NOREMOVE);
+
         using var server = new PreviewHostServer(pipeName, parentPid, token);
         server.SetStaThreadId(NativeMethods.GetCurrentThreadId());
 
-        // Run server in background Task
+        // Run server in background Task; always request STA shutdown when RunAsync exits or faults.
         var serverTask = Task.Run(async () =>
         {
-            await server.RunAsync().ConfigureAwait(false);
-        });
-
-        // Run Win32 Message Pump on STA Thread
-        while (server.ShutdownState != 2)
-        {
-            while (NativeMethods.PeekMessage(out var msg, IntPtr.Zero, 0, 0, NativeMethods.PM_REMOVE))
+            try
             {
-                if (msg.message == NativeMethods.WM_QUIT)
-                {
-                    server.RequestShutdown();
-                    break;
-                }
-
-                NativeMethods.TranslateMessage(ref msg);
-                NativeMethods.DispatchMessage(ref msg);
+                await server.RunAsync().ConfigureAwait(false);
             }
-
-            if (serverTask.IsCompleted && server.ShutdownState == 0)
+            finally
             {
                 server.RequestShutdown();
             }
+        });
 
-            server.ProcessPendingStaActions();
-            Thread.Sleep(10);
+        RunMessageLoop(server, serverTask);
+    }
+
+    internal static StaLoopStats RunMessageLoop(PreviewHostServer server, Task serverTask, Action? onLoopReady = null)
+    {
+        // Ensure the STA message queue exists even when invoked directly from tests.
+        NativeMethods.PeekMessage(out _, IntPtr.Zero, 0, 0, NativeMethods.PM_NOREMOVE);
+
+        // Immediately wake the STA loop if serverTask completes/faults while idle.
+        _ = serverTask.ContinueWith(
+            static (_, state) => ((PreviewHostServer)state!).RequestShutdown(),
+            server,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+        onLoopReady?.Invoke();
+
+        long waitWakeupCount = 0;
+        var safeWaitHandle = server.WakeWaitHandle.SafeWaitHandle;
+        var handleRefAdded = false;
+        try
+        {
+            safeWaitHandle.DangerousAddRef(ref handleRefAdded);
+            var waitHandles = new[] { safeWaitHandle.DangerousGetHandle() };
+
+            while (server.ShutdownState != 2)
+            {
+                while (NativeMethods.PeekMessage(out var msg, IntPtr.Zero, 0, 0, NativeMethods.PM_REMOVE))
+                {
+                    if (msg.message == NativeMethods.WM_QUIT)
+                    {
+                        server.RequestShutdown();
+                        break;
+                    }
+
+                    NativeMethods.TranslateMessage(ref msg);
+                    NativeMethods.DispatchMessage(ref msg);
+                }
+
+                if (serverTask.IsCompleted && server.ShutdownState == 0)
+                {
+                    server.RequestShutdown();
+                }
+
+                server.ProcessPendingStaActions();
+
+                if (server.ShutdownState == 2)
+                {
+                    break;
+                }
+
+                // Re-check pending work right before waiting so work queued during drain never waits.
+                if (server.HasPendingStaActions || (serverTask.IsCompleted && server.ShutdownState == 0))
+                {
+                    continue;
+                }
+
+                var waitResult = NativeMethods.MsgWaitForMultipleObjectsEx(
+                    1,
+                    waitHandles,
+                    NativeMethods.INFINITE,
+                    NativeMethods.QS_ALLINPUT,
+                    NativeMethods.MWMO_INPUTAVAILABLE);
+
+                waitWakeupCount++;
+
+                if (waitResult == NativeMethods.WAIT_FAILED)
+                {
+                    var err = Marshal.GetLastWin32Error();
+                    HostPerfLog.Write($"[STA] MsgWaitForMultipleObjectsEx failed Win32Error={err}; requesting shutdown");
+                    server.RequestShutdown();
+                    server.ProcessPendingStaActions();
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            if (handleRefAdded)
+            {
+                safeWaitHandle.DangerousRelease();
+            }
         }
 
+        return new StaLoopStats(waitWakeupCount);
     }
 }

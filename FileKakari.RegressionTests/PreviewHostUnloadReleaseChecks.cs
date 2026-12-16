@@ -20,6 +20,7 @@ internal static class PreviewHostUnloadReleaseChecks
         await checkAsync("unload-release-falls-back-to-host-disposal-when-ack-missing", () => VerifyUnloadAckMissingFallbackAndFailureNotificationAsync(fixturesDirectory));
         await checkAsync("unload-stale-request-does-not-clear-subsequent-load", () => VerifyStaleUnloadDoesNotAffectSubsequentLoadAsync(fixturesDirectory));
         await checkAsync("unload-retry-race-before-pending-registration-never-sends-after-load-b", () => VerifyUnloadRetryRaceBeforeRegistrationAsync(fixturesDirectory));
+        await checkAsync("unload-initial-connection-check-interrupted-by-load-b-never-sends-stale-unload", () => VerifyUnloadInitialConnectionCheckRaceAsync(fixturesDirectory));
         await checkAsync("unload-release-failure-state-persists-until-host-exits", () => VerifyReleaseFailureStatePersistsUntilHostExitsAsync(fixturesDirectory));
         await checkAsync("unload-session-exception-reports-failure-and-triggers-host-termination-fallback", () => VerifyShellSessionUnloadExceptionTriggersFallbackAsync(fixturesDirectory));
         await checkAsync("unload-concurrent-release-while-host-terminating-never-false-succeeds", () => VerifyConcurrentReleaseWhileHostTerminatingAsync(fixturesDirectory));
@@ -293,6 +294,7 @@ internal static class PreviewHostUnloadReleaseChecks
         public PreviewHostProcessManager? ActiveManager { get; private set; }
         public ConcurrentQueue<string> ReceivedUnloadRequestIds { get; } = new();
         public ConcurrentQueue<string> ReceivedCommands { get; } = new();
+        public Action? OnIsConnectedCheck { get; set; }
 
         public void Start()
         {
@@ -459,7 +461,14 @@ internal static class PreviewHostUnloadReleaseChecks
             }
 
             public int HostProcessId => _manager.HostProcessId;
-            public bool IsConnected => _manager.IsConnected;
+            public bool IsConnected
+            {
+                get
+                {
+                    _owner.OnIsConnectedCheck?.Invoke();
+                    return _manager.IsConnected;
+                }
+            }
             public event Action<PreviewLoadedEvent>? PreviewLoaded;
             public event Action<PreviewFailedEvent>? PreviewFailed;
             public event Action<PreviewUnloadedEvent>? PreviewUnloaded;
@@ -640,6 +649,101 @@ internal static class PreviewHostUnloadReleaseChecks
                 $"Stale UnloadPreview was sent AFTER Load B ({label})! Commands={string.Join(", ", commands)}");
             Require(server.HostStartCount == 1 && coordinator.CurrentHost is { IsConnected: true },
                 $"Host was unnecessarily restarted during retry race ({label}, starts={server.HostStartCount}).");
+        }
+        finally
+        {
+            await coordinator.DisposeAsync();
+            await server.DisposeAsync();
+        }
+    }
+
+    private static async Task VerifyUnloadInitialConnectionCheckRaceAsync(string fixturesDirectory)
+    {
+        await VerifyUnloadInitialConnectionCheckCaseAsync(fixturesDirectory, isReleaseUnload: false);
+        await VerifyUnloadInitialConnectionCheckCaseAsync(fixturesDirectory, isReleaseUnload: true);
+    }
+
+    private static async Task VerifyUnloadInitialConnectionCheckCaseAsync(string fixturesDirectory, bool isReleaseUnload)
+    {
+        var label = isReleaseUnload ? "release" : "normal";
+        var fileA = Path.Combine(fixturesDirectory, $"unload-conn-race-{label}-a-{Guid.NewGuid():N}.xlsx");
+        var fileB = Path.Combine(fixturesDirectory, $"unload-conn-race-{label}-b-{Guid.NewGuid():N}.xlsx");
+        await File.WriteAllTextAsync(fileA, "file-a");
+        await File.WriteAllTextAsync(fileB, "file-b");
+
+        using var server = new RealPipeFileLockHostServer(fileA, unloadDelayMs: 0, sendUnloadAck: true);
+        server.Start();
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            server.Factory,
+            attachTimeout: TimeSpan.FromSeconds(1),
+            defaultLoadTimeout: TimeSpan.FromSeconds(3),
+            officeLoadTimeout: TimeSpan.FromSeconds(3),
+            maxAutoRetries: 1);
+
+        try
+        {
+            var loadA = await coordinator.ExecuteLoadAsync(CreateRequest($"req-conn-{label}-a", 1, fileA), CancellationToken.None);
+            Require(loadA.Status == PreviewHostLoadStatus.Loaded, $"Initial Load A ({label}) failed: {loadA.Status}");
+
+            // Arm deterministic interruption during the very first host.IsConnected check inside Unload:
+            // Load B executes to completion while Unload is checking host.IsConnected.
+            var armed = 1;
+            PreviewHostLoadOutcome? loadBOutcome = null;
+            server.OnIsConnectedCheck = () =>
+            {
+                if (Interlocked.Exchange(ref armed, 0) != 1)
+                {
+                    return;
+                }
+
+                loadBOutcome = Task.Run(() =>
+                    coordinator.ExecuteLoadAsync(CreateRequest($"req-conn-{label}-b", 2, fileB), CancellationToken.None))
+                    .WaitAsync(TimeSpan.FromSeconds(3))
+                    .GetAwaiter()
+                    .GetResult();
+            };
+
+            try
+            {
+                if (isReleaseUnload)
+                {
+                    var outcome = await coordinator.EnsureUnloadedForReleaseAsync(
+                        "primary",
+                        $"unload-conn-{label}",
+                        sendTimeout: TimeSpan.FromSeconds(1),
+                        ackTimeout: TimeSpan.FromSeconds(1));
+                    Require(outcome.Status == PreviewHostUnloadStatus.SupersededByNewLoad,
+                        $"Release unload ({label}) interrupted during IsConnected expected SupersededByNewLoad, got {outcome.Status} ({outcome.Reason}).");
+                }
+                else
+                {
+                    var sent = await coordinator.UnloadPreviewAsync(
+                        "primary",
+                        $"unload-conn-{label}",
+                        timeout: TimeSpan.FromSeconds(1));
+                    Require(!sent,
+                        $"Normal unload ({label}) interrupted during initial IsConnected unexpectedly returned true (stale unload sent after Load B!).");
+                }
+            }
+            finally
+            {
+                server.OnIsConnectedCheck = null;
+            }
+
+            Require(loadBOutcome is { Status: PreviewHostLoadStatus.Loaded },
+                $"Load B ({label}) did not complete during initial IsConnected check (outcome={loadBOutcome?.Status}).");
+
+            await Task.Delay(50);
+
+            var commands = server.ReceivedCommands.ToArray();
+            var loadBIndex = Array.FindLastIndex(commands, c => c.StartsWith($"LoadPreview:req-conn-{label}-b", StringComparison.Ordinal));
+            Require(loadBIndex >= 0, $"Server did not record Load B ({label}). Commands={string.Join(", ", commands)}");
+            var staleUnloadsAfterLoadB = commands.Skip(loadBIndex + 1).Where(c => c.StartsWith("UnloadPreview:", StringComparison.Ordinal)).ToArray();
+            Require(staleUnloadsAfterLoadB.Length == 0,
+                $"Stale UnloadPreview was sent AFTER Load B ({label}) during initial connection check! Commands={string.Join(", ", commands)}");
+            Require(server.HostStartCount == 1 && coordinator.CurrentHost is { IsConnected: true },
+                $"Host was unnecessarily restarted ({label}, starts={server.HostStartCount}).");
         }
         finally
         {

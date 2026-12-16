@@ -190,6 +190,7 @@ public sealed class PreviewHostSessionCoordinator
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default)
     {
+        var opSeq = GetCurrentOperationSequence();
         CancelActiveAttempt("unload-preview");
         var host = Volatile.Read(ref _currentHost);
         if (host is null || !host.IsConnected)
@@ -197,7 +198,6 @@ public sealed class PreviewHostSessionCoordinator
             return false;
         }
 
-        var opSeq = GetCurrentOperationSequence();
         var effectiveTimeout = timeout ?? PreviewHostProcessManager.DefaultAuxiliarySendTimeout;
         var baseReqId = string.IsNullOrEmpty(requestId)
             ? $"unload-{Interlocked.Increment(ref _unloadRequestSequence)}"
@@ -290,8 +290,8 @@ public sealed class PreviewHostSessionCoordinator
         TimeSpan? hostExitTimeout = null,
         CancellationToken cancellationToken = default)
     {
-        CancelActiveAttempt("unload-for-release");
         var opSeq = GetCurrentOperationSequence();
+        CancelActiveAttempt("unload-for-release");
         var host = Volatile.Read(ref _currentHost);
         var baseReqId = string.IsNullOrEmpty(requestId)
             ? $"unload-release-{Interlocked.Increment(ref _unloadRequestSequence)}"

@@ -1175,8 +1175,24 @@ public partial class MainWindow
         ClearFileDropHighlight();
     }
 
+    private (FolderTab Tab, Stopwatch Timer)? _subTabPress;
+
     private async void WorkspacePaneSubTabBar_PreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
+        if (e.ChangedButton == MouseButton.Left && e.ClickCount == 1
+            && FindVisualParent<ListBoxItem>(e.OriginalSource as DependencyObject)?.DataContext is FolderTab tabUnderPointer
+            && sender is ListBox { DataContext: FolderPane owner } && !ReferenceEquals(owner.ActiveTab, tabUnderPointer)
+            && FindVisualParent<Button>(e.OriginalSource as DependencyObject) is null)
+        {
+            var timer = Stopwatch.StartNew();
+            _subTabPress = (tabUnderPointer, timer);
+            // A cancelled click must not supply a start time to a later switch.
+            _ = Dispatcher.InvokeAsync(() =>
+            {
+                if (ReferenceEquals(_subTabPress?.Timer, timer)) _subTabPress = null;
+            }, DispatcherPriority.Input);
+        }
+
         if (_activeWorkspaceSession is not null
             && e.ChangedButton == MouseButton.Left)
         {
@@ -1631,9 +1647,10 @@ public partial class MainWindow
     private Task LoadFolderPaneItemsAsync(
         FolderPane pane,
         FileListRestorePolicy policy = FileListRestorePolicy.ExactRestore,
-        string restoreTrigger = "pane-load-complete")
+        string restoreTrigger = "pane-load-complete",
+        Stopwatch? subTabTimer = null)
     {
-        return LoadFolderPaneItemsAsync(pane, CancellationToken.None, policy, restoreTrigger, 0);
+        return LoadFolderPaneItemsAsync(pane, CancellationToken.None, policy, restoreTrigger, 0, subTabTimer);
     }
 
     internal async Task ClearWorkspacePaneAfterFolderLoadFailureAsync(
@@ -1684,7 +1701,8 @@ public partial class MainWindow
         CancellationToken cancellationToken,
         FileListRestorePolicy policy,
         string restoreTrigger = "pane-load-complete",
-        int workspaceSwitchId = 0)
+        int workspaceSwitchId = 0,
+        Stopwatch? subTabTimer = null)
     {
         PerfLog.WriteVerbose(
             $"folder-pane-load-request paneId={pane.Id} stateId={pane.ActiveTabState?.Id ?? "null"} " +
@@ -1705,7 +1723,7 @@ public partial class MainWindow
         {
             ApplyColumnWidthsToWorkspacePane(pane);
             UpdateWorkspacePaneColumnHeadersForPane(pane);
-            var paneLoadTask = _folderPaneController.LoadPaneItemsAsync(pane, cancellationToken, restoreTrigger == "watch-date-groups");
+            var paneLoadTask = _folderPaneController.LoadPaneItemsAsync(pane, cancellationToken, restoreTrigger == "watch-date-groups", subTabTimer);
             var requestedGeneration = pane.FileList.LoadGeneration;
             var appliedDiff = await paneLoadTask;
             loadTiming?.Mark("loadComplete");
@@ -2786,6 +2804,7 @@ public partial class MainWindow
             return;
         }
 
+        var timer = Stopwatch.StartNew();
         var newIndex = (pane.ActiveTabIndex + offset + pane.Tabs.Count) % pane.Tabs.Count;
         if (IsDiagLogEnabled) WriteDiagLog($"SwitchSubTabByOffsetAsync index={pane.ActiveTabIndex}->{newIndex}");
 
@@ -2822,7 +2841,7 @@ public partial class MainWindow
             ApplyDisplayModeToPane(pane);
             pane.RefreshDisplay();
 
-            await LoadFolderPaneItemsAsync(pane, restoreTrigger: "subtab-selection-changed");
+            await LoadFolderPaneItemsAsync(pane, restoreTrigger: "subtab-selection-changed", subTabTimer: timer);
 
             UpdateFolderWatchForWorkspacePanes();
             ApplyColumnSettingsToWorkspacePane(pane);
@@ -2836,6 +2855,7 @@ public partial class MainWindow
 
         FocusActiveFileList();
         FocusSelectedListViewItemOfActivePane();
+        QueueSubTabTimingResult(pane, targetTab, timer);
     }
 
     private void RestoreWorkspacePaneSubTabSelection(ListBox? listBox, FolderPane pane, FolderTab selectedTab)
@@ -2929,6 +2949,9 @@ public partial class MainWindow
                 return;
             }
 
+            var timer = _subTabPress is { } press && ReferenceEquals(press.Tab, pane.ActiveTab)
+                ? press.Timer : e.RemovedItems.Count > 0 ? Stopwatch.StartNew() : null;
+            _subTabPress = null;
             using var switchTiming = PaneLoadTiming.Start(pane, "subtab-click-total");
             if (e.RemovedItems.OfType<FolderTab>().FirstOrDefault() is { } previousTab)
             {
@@ -2948,15 +2971,31 @@ public partial class MainWindow
                 activeTab.State.CurrentPath = activeTab.Navigation.CurrentPath;
                 ApplyDisplayModeToPane(pane);
                 pane.RefreshDisplay();
-                await LoadFolderPaneItemsAsync(pane, restoreTrigger: "subtab-selection-changed");
+                await LoadFolderPaneItemsAsync(pane, restoreTrigger: "subtab-selection-changed", subTabTimer: timer);
                 UpdateFolderWatchForWorkspacePanes();
                 ApplyColumnSettingsToWorkspacePane(pane);
 
                 UpdateWindowTitle();
                 ScheduleSessionSave("subtab-selection-changed");
+                if (timer is not null) QueueSubTabTimingResult(pane, activeTab, timer);
             }
             switchTiming?.Complete();
         }
+    }
+
+    private void QueueSubTabTimingResult(FolderPane pane, FolderTab tab, Stopwatch timer)
+    {
+        // Let the final layout and pending input run. Never overwrite a newer load.
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            if (!ReferenceEquals(pane.FileList.SubTabTimer, timer)) return;
+            timer.Stop();
+            if (!ReferenceEquals(pane.ActiveTab, tab) || !pane.IsActiveStateLoaded
+                || !IsPaneOwnedByActiveWorkspaceSession(pane)) return;
+            PerfLog.WriteTiming($"subtab-ready pane={pane.Id} state={tab.State.Id} elapsedMs={timer.ElapsedMilliseconds}");
+            if (GetFolderPaneListView(pane) is { } list)
+                UpdateWorkspacePaneStatusAsync(pane, list.SelectedItems.OfType<FileEntry>().ToList());
+        }, DispatcherPriority.Background);
     }
 
     private void BringWorkspacePaneSelectedSubTabIntoView(ListBox listBox)

@@ -923,7 +923,7 @@ public partial class MainWindow
                             state.ClearPendingExternalChange();
                             state.LastLoadedAt = pane.FileList.LastLoadedAt = DateTimeOffset.UtcNow;
                         }
-                        _folderPaneController.UpdateStatusAsync(pane, GetSelectedWorkspacePaneEntries(pane));
+                        _ = _folderPaneController.UpdateStatusAsync(pane, GetSelectedWorkspacePaneEntries(pane));
                         _performanceLogger.Write($"folder-pane-watch-metadata-applied paneId={pane.Id} files={updates.Count}");
                         return true;
                     }

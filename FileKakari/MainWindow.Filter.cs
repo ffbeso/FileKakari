@@ -13,8 +13,6 @@ namespace FileKakari;
 
 public partial class MainWindow
 {
-    private const int FilterDebounceDelayMs = 300;
-
     private void SynchronizeSharedFilterBox(WorkspaceSession session)
     {
         if (FilterBox is null)
@@ -276,10 +274,13 @@ public partial class MainWindow
 
     private void ScheduleNormalFilterApply(WorkspaceTabState state, string filter)
     {
-        LogFilterSchedule(GetNormalFolderPane(), state, filter);
-        _ = _normalFilterDelay.ScheduleAsync(FilterDebounceDelayMs, () =>
+        var delay = PaneFilterDelay.GetDelayMilliseconds(filter, state.GroupMode, _items.Count);
+        LogFilterSchedule(GetNormalFolderPane(), state, filter, delay);
+        var path = state.CurrentPath;
+        _ = _normalFilterDelay.ScheduleAsync(delay, () =>
         {
             if (!_isClosingForSave && WorkspaceSplitGrid.Visibility != Visibility.Visible
+                && string.Equals(state.CurrentPath, path, StringComparison.OrdinalIgnoreCase)
                 && ReferenceEquals(ActiveTabState, state) && FilterBox.Text == filter && state.FilterText == filter)
                 ApplyNormalFilterNow(filter, "debounce");
         });
@@ -287,23 +288,24 @@ public partial class MainWindow
 
     private void ScheduleWorkspacePaneFilterApply(FolderPane pane, WorkspaceTabState state, string filter)
     {
-        LogFilterSchedule(pane, state, filter);
+        var delay = PaneFilterDelay.GetDelayMilliseconds(filter, state.GroupMode, pane.FileList.Items.Count);
+        LogFilterSchedule(pane, state, filter, delay);
         var path = state.CurrentPath;
-        _ = pane.FilterDelay.ScheduleAsync(FilterDebounceDelayMs, () =>
+        _ = pane.FilterDelay.ScheduleAsync(delay, () =>
         {
             if (_isClosingForSave || !ReferenceEquals(pane.ActiveTabState, state)
                 || !string.Equals(state.CurrentPath, path, StringComparison.OrdinalIgnoreCase)
-                || state.FilterText != filter) return;
+                || state.FilterText != filter || pane.FileList.DisplayFilterText == filter) return;
             if (IsWorkspaceDisplayPane(pane) || pane.FileList.IsLoadedFor(state.Id, path))
                 ApplyWorkspacePaneFilterNow(pane, state, filter, "debounce");
         });
     }
 
-    private void LogFilterSchedule(FolderPane? pane, WorkspaceTabState state, string filter)
+    private void LogFilterSchedule(FolderPane? pane, WorkspaceTabState state, string filter, int delay)
     {
         _performanceLogger.Write(
             $"filter-schedule paneId=\"{pane?.Id ?? "normal"}\" tabStateId=\"{state.Id}\" " +
-            $"filterText=\"{EscapeLogValue(filter)}\" delayMs={FilterDebounceDelayMs}");
+            $"filterText=\"{EscapeLogValue(filter)}\" delayMs={delay}");
     }
 
     private void ApplyActiveFilterImmediately(string reason)

@@ -62,7 +62,7 @@ public sealed class FileEntryComparer : IComparer
             string groupLeft = FileGroupHelper.GetGroupKey(left, _groupMode, _groupIndex);
             string groupRight = FileGroupHelper.GetGroupKey(right, _groupMode, _groupIndex);
 
-            if (!string.Equals(groupLeft, groupRight, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(groupLeft, groupRight, StringComparison.Ordinal))
             {
                 if (string.Equals(groupLeft, "フォルダ", StringComparison.OrdinalIgnoreCase)) return -1;
                 if (string.Equals(groupRight, "フォルダ", StringComparison.OrdinalIgnoreCase)) return 1;
@@ -78,7 +78,9 @@ public sealed class FileEntryComparer : IComparer
 
                 string keyL = GetGroupCompareKey(groupLeft);
                 string keyR = GetGroupCompareKey(groupRight);
-                return string.Compare(keyL, keyR, StringComparison.OrdinalIgnoreCase);
+                // WPF groups by exact title, even when normalized sort keys coincide.
+                var order = string.Compare(keyL, keyR, StringComparison.OrdinalIgnoreCase);
+                return order != 0 ? order : string.CompareOrdinal(groupLeft, groupRight);
             }
         }
 

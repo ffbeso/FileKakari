@@ -312,7 +312,8 @@ public partial class MainWindow
         FolderPane pane,
         double offset,
         int workspaceSwitchId = 0,
-        WorkspaceSession? session = null)
+        WorkspaceSession? session = null,
+        bool allowEarlyScroll = false)
     {
         if (offset < 0)
         {
@@ -344,7 +345,8 @@ public partial class MainWindow
         }
         else if (pane.ActiveTabState is { GroupMode: var tabGroupMode and not GroupMode.None, AnchorState: { } tabAnchorState })
         {
-            if (await AnchorScrollService.RestoreAnchorScrollAsync(GetFolderPaneListView(pane), tabAnchorState, tabGroupMode, Dispatcher, isStale: isStale))
+            if (await AnchorScrollService.RestoreAnchorScrollAsync(GetFolderPaneListView(pane), tabAnchorState, tabGroupMode, Dispatcher,
+                isStale: isStale, allowEarlyScroll: allowEarlyScroll))
             {
                 return;
             }
@@ -695,7 +697,8 @@ public partial class MainWindow
 
             if (policy == FileListRestorePolicy.ExactRestore)
             {
-                await RestoreWorkspacePaneExactStateAsync(pane, targetState, workspaceSwitchId, session);
+                await RestoreWorkspacePaneExactStateAsync(pane, targetState, workspaceSwitchId, session,
+                    restoringSubTab: trigger == "subtab-selection-changed");
             }
             else if (policy == FileListRestorePolicy.ScrollOnly)
             {
@@ -758,8 +761,9 @@ public partial class MainWindow
     private async Task RestoreWorkspacePaneExactStateAsync(
         FolderPane pane,
         WorkspaceTabState targetState,
-        int workspaceSwitchId = 0,
-        WorkspaceSession? session = null)
+        int workspaceSwitchId,
+        WorkspaceSession? session,
+        bool restoringSubTab)
     {
         var isStale = CreatePaneRestoreStaleCheck(pane, workspaceSwitchId, session);
         if (targetState.SelectedPaths.Count > 0)
@@ -787,9 +791,18 @@ public partial class MainWindow
             }
         }
 
-        // 通常復元は従来どおりBackgroundまで待つ。削除専用Anchorは、その待ち中に
-        // 未確定位置が描画されないよう、専用のExtent安定待ちへ直接進む。
-        if (GetDeleteScrollRestoreStateForPane(pane) is null)
+        // Hint the first grouped layout before WPF realizes rows at the top.
+        // The saved row and its relative Y are still authoritative after layout.
+        var deleting = GetDeleteScrollRestoreStateForPane(pane) is not null;
+        var restoreGroupedTab = restoringSubTab && !deleting && pane.FileList.PendingAnchorScrollState is null
+            && targetState.GroupMode != GroupMode.None && targetState.AnchorState is not null;
+        if (restoreGroupedTab && targetState.VerticalOffset > 0 && !isStale()
+            && GetFolderPaneListView(pane) is { } listView)
+        {
+            FindVisualChild<ScrollViewer>(listView)?.ScrollToVerticalOffset(targetState.VerticalOffset);
+        }
+
+        if (!deleting)
         {
             await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Background);
         }
@@ -803,7 +816,8 @@ public partial class MainWindow
             return;
         }
 
-        await RestoreWorkspacePaneScrollOffsetAsync(pane, targetState.VerticalOffset, workspaceSwitchId, session);
+        await RestoreWorkspacePaneScrollOffsetAsync(pane, targetState.VerticalOffset, workspaceSwitchId, session,
+            allowEarlyScroll: restoreGroupedTab);
         WriteDeleteFlowSnapshot(GetDeleteFlowIdForPane(pane), "viewstate-scroll-restore-complete", pane);
     }
 

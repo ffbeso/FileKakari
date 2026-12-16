@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Globalization;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -8,6 +10,7 @@ namespace FileKakari;
 
 public partial class SettingsView : UserControl
 {
+    private const string RepositoryUrl = "https://github.com/ffbeso/FileKakari";
     private readonly LocalizationService _text;
     private bool _isInitializing = true;
     private bool _hasUnsavedChanges;
@@ -17,6 +20,13 @@ public partial class SettingsView : UserControl
         InitializeComponent();
         _text = text;
         Result = settings.Clone();
+
+        var assembly = typeof(SettingsView).Assembly;
+        var version = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0]
+            ?? assembly.GetName().Version?.ToString(3);
+        VersionText.Text = $"FileKakari v{version}";
+        GitHubLink.ToolTip = RepositoryUrl;
+
         AddHandler(TextBoxBase.TextChangedEvent, new TextChangedEventHandler(SettingsInputChanged), true);
         AddHandler(Selector.SelectionChangedEvent, new SelectionChangedEventHandler(SettingsSelectionChanged), true);
         AddHandler(ToggleButton.CheckedEvent, new RoutedEventHandler(SettingsInputChanged), true);
@@ -162,6 +172,23 @@ public partial class SettingsView : UserControl
         }
 
         return new ThemeSelection(AppThemeMode.System);
+    }
+
+    private void GitHubLink_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            using var browser = Process.Start(new ProcessStartInfo(RepositoryUrl) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                Window.GetWindow(this),
+                ex.Message,
+                _text.Get("SettingsOpenGitHubFailedTitle"),
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
     }
 
     private void SaveButton_Click(object sender, RoutedEventArgs e)

@@ -544,16 +544,20 @@ public partial class MainWindow
                 otherColumnsWidth += w;
             }
 
-            gridView.Columns.Clear();
-
-            foreach (var columnId in ColumnLayoutService.ColumnOrder)
+            // Removing a column invalidates every realized row. On a tab switch the
+            // schema normally stays the same, even when widths and sort arrows change.
+            var columnIds = ColumnLayoutService.ColumnOrder.Where(visibleColumns.Contains).ToArray();
+            var reuseColumns = gridView.Columns.Select(GetColumnId).SequenceEqual(columnIds);
+            if (!reuseColumns)
             {
-                if (!visibleColumns.Contains(columnId))
-                {
-                    continue;
-                }
+                if (listView?.View == gridView) UnhookWorkspacePaneColumnWidthChanges(listView);
+                gridView.Columns.Clear();
+            }
 
-                var column = CreateWorkspacePaneColumn(columnId);
+            for (int i = 0; i < columnIds.Length; i++)
+            {
+                var columnId = columnIds[i];
+                var column = reuseColumns ? gridView.Columns[i] : CreateWorkspacePaneColumn(columnId);
                 var width = _columnLayout.GetColumnWidth(columnId, path, targetSession, pane.Id, tabStateId);
                 if (width <= 0)
                 {
@@ -575,7 +579,7 @@ public partial class MainWindow
                 }
 
                 column.Width = width;
-                gridView.Columns.Add(column);
+                if (!reuseColumns) gridView.Columns.Add(column);
                 _lastObservedColumnWidths[column] = GetObservedColumnWidth(column);
             }
 
@@ -583,7 +587,7 @@ public partial class MainWindow
             PerfLog.WriteVerbose(
                 $"columns-apply-workspace paneId={pane.Id} path=\"{resolvedPath}\" gridHash={gridView.GetHashCode()} " +
                 $"visible={gridView.Columns.Count} listViewItems={FindListViewForPane(pane)?.Items.Count.ToString() ?? "null"} " +
-                $"folderPaneItems={pane.FileList.Items.Count} itemsViewCount={pane.FileList.ItemsView.Cast<object>().Count()}");
+                $"folderPaneItems={pane.FileList.Items.Count} itemsViewCount={CollectionViewUpdate.Count(pane.FileList.ItemsView)}");
         }
         finally
         {

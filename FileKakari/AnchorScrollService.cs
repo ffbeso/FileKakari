@@ -41,36 +41,33 @@ internal static class AnchorScrollService
         }
 
         FileEntry? anchorEntry = null;
-        double anchorRelativeOffset = 0;
-        int anchorIndex = -1;
+        double anchorRelativeOffset = double.PositiveInfinity;
 
-        // GroupHeader ではなく必ず実 FileEntry の ListViewItem だけを探索
-        for (int i = 0; i < listView.Items.Count; i++)
+        // Recycled containers need not be in visual order. Only examine realized
+        // rows, then resolve the winning row's neighbours in the filtered view.
+        foreach (var container in FileListRangeSelectionHelper.EnumerateRealizedRows(scrollViewer))
         {
-            if (listView.Items[i] is FileEntry entry &&
-                listView.ItemContainerGenerator.ContainerFromItem(entry) is ListViewItem container)
-            {
-                try
-                {
-                    var transform = container.TransformToAncestor(scrollViewer);
-                    var containerTop = transform.Transform(new Point(0, 0)).Y;
-                    var containerBottom = containerTop + container.ActualHeight;
+            if (!container.IsVisible || container.Content is not FileEntry entry
+                || ItemsControl.ItemsControlFromItemContainer(container) != listView)
+                continue;
 
-                    if (containerBottom > 0)
-                    {
-                        anchorEntry = entry;
-                        anchorRelativeOffset = containerTop;
-                        anchorIndex = i;
-                        break;
-                    }
-                }
-                catch (InvalidOperationException)
+            try
+            {
+                var top = container.TransformToAncestor(scrollViewer).Transform(new Point()).Y;
+                if (top + container.ActualHeight > 0 && top < scrollViewer.ActualHeight && top < anchorRelativeOffset)
                 {
+                    anchorEntry = entry;
+                    anchorRelativeOffset = top;
                 }
+            }
+            catch (InvalidOperationException)
+            {
+                // A recycled row may already have detached during layout.
             }
         }
 
-        if (anchorEntry == null)
+        var anchorIndex = anchorEntry is null ? -1 : listView.Items.IndexOf(anchorEntry);
+        if (anchorEntry is null || anchorIndex < 0)
         {
             return null;
         }

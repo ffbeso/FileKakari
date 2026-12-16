@@ -5,6 +5,13 @@ internal sealed class PaneFilterDelay
 {
     private CancellationTokenSource? _pending;
 
+    internal static int GetDelayMilliseconds(string filter, GroupMode grouping, int itemCount)
+    {
+        // Coalesce rapid edits before rebuilding a large grouped view.
+        if (string.IsNullOrWhiteSpace(filter)) return 50;
+        return grouping != GroupMode.None && itemCount >= 500 ? 250 : 120;
+    }
+
     internal void Cancel() => _pending?.Cancel();
 
     internal async Task ScheduleAsync(int milliseconds, Action apply)

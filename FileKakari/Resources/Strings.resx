@@ -73,6 +73,8 @@
   <data name="FilterPlaceholder" xml:space="preserve"><value>Filter</value></data>
   <data name="StatusFolderSummary" xml:space="preserve"><value>Total {0:N0} items</value></data>
   <data name="StatusFilterSummary" xml:space="preserve"><value>{0:N0} / {1:N0} items shown  Filter: {2}</value></data>
+  <data name="SubTabSwitching" xml:space="preserve"><value>Switching tabs…</value></data>
+  <data name="SubTabElapsed" xml:space="preserve"><value>Tab switch {0:N0} ms</value></data>
   <data name="StatusSelectionSummary" xml:space="preserve"><value>Selected {0:N0} items, {1}</value></data>
   <data name="StatusPcSummary" xml:space="preserve"><value>{0:N0} drives, {1} free / {2} total</value></data>
   <data name="DeletedMultiple" xml:space="preserve"><value>Deleted {0:N0} items.</value></data>
@@ -120,6 +122,8 @@
   <data name="CopiedTo" xml:space="preserve"><value>Copied to {0}</value></data>
   <data name="MovedTo" xml:space="preserve"><value>Moved to {0}</value></data>
   <data name="CopiedMultiple" xml:space="preserve"><value>Copied {0:N0} items.</value></data>
+  <data name="MoveIncompleteTitle" xml:space="preserve"><value>Move incomplete</value></data>
+  <data name="MoveIncomplete" xml:space="preserve"><value>Confirmed {0:N0} of {1:N0} moves. Check the source and destination folders.</value></data>
   <data name="MovedMultiple" xml:space="preserve"><value>Moved {0:N0} items.</value></data>
   <data name="MultipleItems" xml:space="preserve"><value>{0:N0} items</value></data>
   <data name="UndoComplete" xml:space="preserve"><value>Undo complete.</value></data>
@@ -215,6 +219,7 @@ Items: {1:N0}</value></data>
   <data name="SettingsOpenFolderFailedTitle" xml:space="preserve"><value>Open settings folder failed</value></data>
   <data name="SettingsOpenThemesFolder" xml:space="preserve"><value>Open Themes Folder</value></data>
   <data name="SettingsOpenThemesFolderFailedTitle" xml:space="preserve"><value>Open themes folder failed</value></data>
+  <data name="SettingsOpenGitHubFailedTitle" xml:space="preserve"><value>Could not open GitHub</value></data>
   <data name="SettingsSave" xml:space="preserve"><value>Save</value></data>
   <data name="SettingsCancel" xml:space="preserve"><value>Cancel</value></data>
   <data name="WorkspaceMenuOpen" xml:space="preserve"><value>Open as Workspace...</value></data>

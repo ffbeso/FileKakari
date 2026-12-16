@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
 
@@ -20,7 +21,6 @@ sealed class FolderPaneController
     private readonly Func<string, bool> _shouldLoadExtraColumns;
     private readonly Func<FolderPane, WorkspaceTabState, bool> _isCurrentPaneOwner;
     private readonly Func<FolderPane, ListView?>? _getListView;
-    private int _statusVersion;
 
     internal FolderPaneController(
         ObservableCollection<FolderPane> displayPanes,
@@ -93,7 +93,8 @@ sealed class FolderPaneController
         return LoadPaneItemsAsync(pane, CancellationToken.None);
     }
 
-    internal async Task<bool> LoadPaneItemsAsync(FolderPane pane, CancellationToken cancellationToken, bool refreshDateGroups = false)
+    internal async Task<bool> LoadPaneItemsAsync(FolderPane pane, CancellationToken cancellationToken, bool refreshDateGroups = false,
+        Stopwatch? subTabTimer = null)
     {
         var targetState = pane.ActiveTabState;
         if (targetState is null)
@@ -105,6 +106,7 @@ sealed class FolderPaneController
         cancellationToken.ThrowIfCancellationRequested();
         var requestedPath = targetState.CurrentPath;
         var loadGeneration = pane.FileList.BeginLoad(targetState.Id, requestedPath);
+        pane.FileList.SubTabTimer = subTabTimer;
         var enumerationCompleted = false;
         _ = VerifyInactiveTabPathsAsync(pane);
 
@@ -116,12 +118,40 @@ sealed class FolderPaneController
             return false;
         }
 
+        if (subTabTimer is not null && targetState.GroupMode != GroupMode.None
+            && targetState.CachedItems is { Count: >= 500 })
+        {
+            // Let the tab highlight paint before WPF lays out the grouped rows.
+            // Recheck ownership and cache validity after yielding.
+            pane.FileList.StatusText = _text.Get("SubTabSwitching");
+            // Do not lay out the old rows under the newly selected tab. Keep a
+            // focused list visible for keyboard switches and inline editing.
+            var list = _getListView?.Invoke(pane);
+            var hideOutgoing = list is { Visibility: Visibility.Visible, IsKeyboardFocusWithin: false }
+                && ReferenceEquals(list.DataContext, pane);
+            try
+            {
+                if (hideOutgoing) list!.SetCurrentValue(UIElement.VisibilityProperty, Visibility.Collapsed);
+                await Dispatcher.Yield(DispatcherPriority.Loaded);
+            }
+            finally
+            {
+                if (hideOutgoing) list!.SetCurrentValue(UIElement.VisibilityProperty, Visibility.Visible);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!ReferenceEquals(pane.ActiveTabState, targetState)
+                || !pane.FileList.IsLoadCurrent(loadGeneration, targetState.Id, requestedPath)) return false;
+        }
+
         // Measure folder listing duration (ms) for performance logging
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
 
         if (CanRestorePaneCache(pane, targetState)
             && targetState.CachedItems is { } cachedItems)
         {
+            // A superseded enumeration cannot clear its flag in finally. This
+            // generation restores synchronously and must not block new drags.
+            pane.IsLoading = false;
             targetState.SetPathMissing(false);
             pane.FileList.IsPathMissing = false;
             var cachedSortFoldersFirst = _sortFoldersFirst();
@@ -190,7 +220,8 @@ sealed class FolderPaneController
             var enumerationSortColumn = sortColumn;
             _performanceLogger.Write($"folder-pane-load-start paneId={pane.Id} stateId={targetState.Id} path=\"{targetState.CurrentPath}\" sort={sortColumn}:{sortAscending} shellIcons={_devListPerfOptions.ShellIconsEnabled}");
 
-            var items = await Task.Run(() =>
+            var groupMode = targetState.GroupMode;
+            var (items, preparedGroups) = await Task.Run(() =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var entries = _fileService.Enumerate(
@@ -202,7 +233,16 @@ sealed class FolderPaneController
                     cancellationToken).ToList();
                 enumerationCompleted = true;
 
-                return entries;
+                // These new entries are still private to the worker. Never read
+                // live pane rows or the tab's mutable state from this thread.
+                FileListGroupCache? groups = null;
+                if (groupMode != GroupMode.None && !refreshDateGroups && entries.Count >= 2048)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    groups = new FileListGroupCache();
+                    groups.EnsureRepresentatives(entries, groupMode, sortColumn, sortAscending, sortFoldersFirst);
+                }
+                return (entries, groups);
             }, cancellationToken);
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -226,7 +266,7 @@ sealed class FolderPaneController
                 pane.FileList.LastLoadedAt = targetState.LastLoadedAt;
                 targetState.ClearPendingExternalChange();
                 targetState.LastLoadElapsedMs = stopwatch.ElapsedMilliseconds;
-                UpdateStatusAsync(pane, listView.SelectedItems.OfType<FileEntry>().ToArray());
+                _ = UpdateStatusAsync(pane, listView.SelectedItems.OfType<FileEntry>().ToArray());
                 pane.RefreshDisplay();
                 _performanceLogger.Write($"folder-pane-date-group-diff paneId={pane.Id} items={items.Count}");
                 return true;
@@ -265,7 +305,8 @@ sealed class FolderPaneController
                 targetState.StoreItems(requestedPath, items);
                 using (pane.FileList.ItemsView.DeferRefresh())
                 {
-                    pane.FileList.ReplaceItems(requestedPath, items, targetState.LastLoadedAt, targetState.Id);
+                    pane.FileList.ReplaceItems(requestedPath, items, targetState.LastLoadedAt, targetState.Id,
+                        preparedGroups: groupMode == targetState.GroupMode ? preparedGroups : null);
                     ApplyViewStateToPane(pane, targetState, sortFoldersFirst);
                 }
             }
@@ -376,12 +417,12 @@ sealed class FolderPaneController
             currentSummary,
             pane.FileList.StatusMessagePrefix,
             [],
-            selectedSizeText: null, elapsedMs: pane.ActiveTabState?.LastLoadElapsedMs);
+            selectedSizeText: null, elapsedMs: pane.ActiveTabState?.LastLoadElapsedMs, subTabTimer: pane.FileList.SubTabTimer);
     }
 
-    internal async void UpdateStatusAsync(FolderPane pane, IReadOnlyList<FileEntry> selectedEntries)
+    internal async Task UpdateStatusAsync(FolderPane pane, IReadOnlyList<FileEntry> selectedEntries)
     {
-        var version = Interlocked.Increment(ref _statusVersion);
+        var owner = pane.ActiveTabState;
         if (pane.FileList.IsPathMissing || pane.ActiveTabState?.IsPathMissing == true)
         {
             var missingPath = pane.ActiveTabState?.CurrentPath ?? pane.FileList.CurrentPath;
@@ -389,35 +430,16 @@ sealed class FolderPaneController
             return;
         }
         var currentSummary = BuildCurrentViewSummary(pane);
-        pane.FileList.StatusText = _statusSummary.BuildStatusSummary(
-            currentSummary,
-            pane.FileList.StatusMessagePrefix,
-            selectedEntries,
-            selectedSizeText: null, elapsedMs: pane.ActiveTabState?.LastLoadElapsedMs);
+        string Summary(string? size) => _statusSummary.BuildStatusSummary(
+            currentSummary, pane.FileList.StatusMessagePrefix, selectedEntries,
+            size, elapsedMs: owner?.LastLoadElapsedMs, subTabTimer: pane.FileList.SubTabTimer);
 
-        if (selectedEntries.Count == 0 || !_devListPerfOptions.StatusAggregationEnabled)
-        {
-            return;
-        }
+        var version = pane.FileList.SetStatus(Summary(null));
+        if (selectedEntries.Count == 0 || !_devListPerfOptions.StatusAggregationEnabled) return;
 
-        try
-        {
-            using var cts = new CancellationTokenSource();
-            var selectedSize = await Task.Run(() => StatusSummaryService.SumKnownFileSizes(selectedEntries, cts.Token), cts.Token);
-            if (version != _statusVersion)
-            {
-                return;
-            }
-
-            pane.FileList.StatusText = _statusSummary.BuildStatusSummary(
-                currentSummary,
-                pane.FileList.StatusMessagePrefix,
-                selectedEntries,
-                StatusSummaryService.FormatSize(selectedSize), elapsedMs: pane.ActiveTabState?.LastLoadElapsedMs);
-        }
-        catch (OperationCanceledException)
-        {
-        }
+        var selectedSize = await Task.Run(() => StatusSummaryService.SumKnownFileSizes(selectedEntries, CancellationToken.None));
+        if (pane.FileList.StatusVersion == version && ReferenceEquals(owner, pane.ActiveTabState))
+            pane.FileList.StatusText = Summary(StatusSummaryService.FormatSize(selectedSize));
     }
 
     private void ReplaceDisplayPanes(IEnumerable<FolderPane> panes)

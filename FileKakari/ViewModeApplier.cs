@@ -6,6 +6,10 @@ namespace FileKakari;
 internal sealed class ViewModeApplier
 {
     private readonly ListView _itemsList;
+    private Style? _rowStyle;
+    private System.Windows.Media.FontFamily? _rowFont;
+    private double _rowFontSize;
+    private double _rowHeight;
     private readonly GridView _detailsGridView;
     private readonly FrameworkElement _resourceOwner;
     private readonly Func<bool> _isDiagnosticRowStyleEnabled;
@@ -53,7 +57,7 @@ internal sealed class ViewModeApplier
             }
         }
 
-        listView.ItemTemplate = null;
+        if (mode != FileDisplayMode.List) listView.ItemTemplate = null;
 
         switch (mode)
         {
@@ -88,12 +92,21 @@ internal sealed class ViewModeApplier
 
     private void ApplyContainerStyle(ListView listView, Style? baseStyle, double rowHeight)
     {
-        var itemStyle = baseStyle is null
-            ? new Style(typeof(ListViewItem))
-            : new Style(typeof(ListViewItem), baseStyle);
-        itemStyle.Setters.Add(new Setter(Control.FontFamilyProperty, listView.FontFamily));
-        itemStyle.Setters.Add(new Setter(Control.FontSizeProperty, listView.FontSize));
-        itemStyle.Setters.Add(new Setter(FrameworkElement.HeightProperty, rowHeight));
-        listView.ItemContainerStyle = itemStyle;
+        // Replacing ItemContainerStyle forces WPF to rebuild the outgoing rows
+        // even when the next tab uses exactly the same appearance.
+        if (_rowStyle is null || !ReferenceEquals(_rowStyle.BasedOn, baseStyle)
+            || _rowHeight != rowHeight || _rowFontSize != listView.FontSize || !Equals(_rowFont, listView.FontFamily))
+        {
+            _rowFont = listView.FontFamily;
+            _rowFontSize = listView.FontSize;
+            _rowHeight = rowHeight;
+            _rowStyle = new Style(typeof(ListViewItem), baseStyle);
+            _rowStyle.Setters.Add(new Setter(Control.FontFamilyProperty, _rowFont));
+            _rowStyle.Setters.Add(new Setter(Control.FontSizeProperty, _rowFontSize));
+            _rowStyle.Setters.Add(new Setter(FrameworkElement.HeightProperty, _rowHeight));
+        }
+
+        if (!ReferenceEquals(listView.ItemContainerStyle, _rowStyle))
+            listView.ItemContainerStyle = _rowStyle;
     }
 }

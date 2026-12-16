@@ -706,6 +706,110 @@ try
         Require(left.PendingAnchorScrollState is null, "New tab inherited previous tab's pending anchor.");
     }));
 
+    await CheckAsync("pane-status-aggregation-independent-and-rejects-obsolete-selection", () => RunOnStaAsync(() =>
+    {
+        var left = new FolderPane("left", [new FolderTab(fixtures), new FolderTab(fixtures)]);
+        var right = new FolderPane("right", [new FolderTab(fixtures)]);
+        var text = new LocalizationService();
+        var controller = new FolderPaneController([left, right], new FileService(new FileSystemEnumerator()),
+            new(), new(), new(text), text, new(), DevListPerfOptions.FromEnvironment(),
+            () => true, _ => false, (_, _) => true);
+        var file = Path.Combine(fixtures, "status-size.txt");
+        File.WriteAllBytes(file, new byte[321]);
+        var entry = FileEntry.FromFileBasic(new FileInfo(file));
+        var pending = controller.UpdateStatusAsync(left, [entry]);
+        controller.UpdateStatus(right);
+        PumpDispatcherUntilComplete(Task.WhenAll(pending, controller.UpdateStatusAsync(right, [entry])));
+        Require(left.FileList.StatusText.Contains("321 B") && right.FileList.StatusText.Contains("321 B"),
+            "One pane suppressed the selection size of another pane.");
+        var old = controller.UpdateStatusAsync(left, [entry]);
+        left.FileList.StatusText = "new operation";
+        PumpDispatcherUntilComplete(old);
+        Require(left.FileList.StatusText == "new operation", "An older selection replaced a newer status.");
+        left.FileList.StatusMessagePrefix = "old operation";
+        left.ActiveTabIndex = 1;
+        left.FileList.BeginLoad(left.ActiveTab!.Id, fixtures);
+        Require(left.FileList.StatusMessagePrefix is null && right.FileList.StatusText.Contains("321 B"),
+            "Switching tabs retained the wrong operation or affected a peer pane.");
+    }));
+
+    await CheckAsync("cached-subtab-releases-previous-load-drag-block", () => RunOnStaAsync(() =>
+    {
+        var first = new FolderTab(fixtures);
+        var cached = new FolderTab(fixtures);
+        var pane = new FolderPane("primary", [first, cached]);
+        var text = new LocalizationService();
+        var controller = new FolderPaneController([pane], new FileService(new FileSystemEnumerator()),
+            new(), new(), new(text), text, new(), DevListPerfOptions.FromEnvironment(),
+            () => true, _ => false, (_, _) => true);
+        cached.StoreItems(fixtures, []);
+        var old = pane.FileList.BeginLoad(first.Id, fixtures);
+        pane.IsLoading = true;
+        pane.SelectedTabId = cached.Id;
+        PumpDispatcherUntilComplete(controller.LoadPaneItemsAsync(pane));
+        Require(!pane.FileList.IsLoadCurrent(old, first.Id, fixtures) && pane.IsActiveStateLoaded
+            && !pane.IsLoading, "Restoring a cached subtab left file dragging blocked.");
+    }));
+
+    await CheckAsync("subtab-reuses-row-style-until-appearance-changes", () => RunOnStaAsync(() =>
+    {
+        var list = new System.Windows.Controls.ListView();
+        var grid = new System.Windows.Controls.GridView();
+        var owner = new System.Windows.Controls.Grid();
+        var views = new ViewModeApplier(list, grid, owner, () => false);
+        views.Apply(FileDisplayMode.Details, 26);
+        var style = list.ItemContainerStyle;
+        views.Apply(FileDisplayMode.Details, 26);
+        Require(style != null && ReferenceEquals(style, list.ItemContainerStyle), "Unchanged style rebuilt outgoing rows.");
+        views.Apply(FileDisplayMode.Compact, 26);
+        Require(!ReferenceEquals(style, list.ItemContainerStyle), "Compact height was ignored.");
+        style = list.ItemContainerStyle;
+        list.FontSize += 2;
+        views.Apply(FileDisplayMode.Compact, 26);
+        Require(!ReferenceEquals(style, list.ItemContainerStyle), "New font size was ignored.");
+        var theme = new System.Windows.Style(typeof(System.Windows.Controls.ListViewItem));
+        owner.Resources[typeof(System.Windows.Controls.ListViewItem)] = theme;
+        views.Apply(FileDisplayMode.Compact, 26);
+        Require(ReferenceEquals(theme, list.ItemContainerStyle.BasedOn), "A new theme retained the previous base style.");
+    }));
+
+    await CheckAsync("subtab-timing-skips-old-duration-and-superseded-layout", () => RunOnStaAsync(() =>
+    {
+        var first = new FolderTab(fixtures);
+        var next = new FolderTab(fixtures);
+        var pane = new FolderPane("primary", [first, next]);
+        var list = new System.Windows.Controls.ListView { DataContext = pane, ItemsSource = pane.FileList.ItemsView };
+        var text = new LocalizationService();
+        var controller = new FolderPaneController([pane], new FileService(new FileSystemEnumerator()),
+            new(), new(), new(text), text, new(), DevListPerfOptions.FromEnvironment(),
+            () => true, _ => false, (_, _) => true, _ => list);
+        var path = Path.Combine(fixtures, "timing.txt");
+        File.WriteAllText(path, "test");
+        var entry = FileEntry.FromFileBasic(new FileInfo(path));
+        first.State.GroupMode = GroupMode.Date;
+        first.StoreItems(fixtures, Enumerable.Repeat(entry, 600).ToArray());
+        next.StoreItems(fixtures, [entry]);
+        next.State.LastLoadElapsedMs = 9876;
+        var old = controller.LoadPaneItemsAsync(pane, CancellationToken.None, subTabTimer: System.Diagnostics.Stopwatch.StartNew());
+        Require(!old.IsCompleted && list.Visibility == System.Windows.Visibility.Collapsed
+            && pane.FileList.StatusText == text.Get("SubTabSwitching"),
+            "Large grouped tab did not yield for the selection highlight.");
+        pane.SelectedTabId = next.Id;
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        PumpDispatcherUntilComplete(controller.LoadPaneItemsAsync(pane, CancellationToken.None, subTabTimer: timer));
+        PumpDispatcherUntilComplete(old);
+        Require(list.Visibility == System.Windows.Visibility.Visible, "Superseded tab left the current list hidden.");
+        Require(pane.IsActiveStateLoaded && pane.FileList.Items.Count == 1 && pane.FileList.SubTabTimer == timer
+            && !pane.FileList.StatusText.Contains(" ms"), "Stale switch published rows or a previous duration.");
+        timer.Stop();
+        controller.UpdateStatus(pane);
+        Require(pane.FileList.StatusText.Contains(text.Format("SubTabElapsed", timer.ElapsedMilliseconds)),
+            "Duration missing after the tab finished.");
+        PumpDispatcherUntilComplete(controller.LoadPaneItemsAsync(pane));
+        Require(pane.FileList.SubTabTimer is null && pane.FileList.StatusText.Contains($"{9876:N0} ms"),
+            "An unrelated reload reused the tab duration.");
+    }));
+
     await CheckAsync("obsolete-group-anchor-restore-does-not-scroll", () => RunOnStaAsync(() =>
     {
         var folder = Path.Combine(fixtures, "stale-anchor");
@@ -871,6 +975,12 @@ try
             Layout();
             Require(System.Windows.Controls.VirtualizingPanel.GetVirtualizationMode(list) == System.Windows.Controls.VirtualizationMode.Recycling,
                 "Changing groups after layout must not switch the virtualization mode.");
+            var length = System.Windows.Controls.VirtualizingPanel.GetCacheLength(list);
+            var unit = System.Windows.Controls.VirtualizingPanel.GetCacheLengthUnit(list);
+            Require(unit == System.Windows.Controls.VirtualizationCacheLengthUnit.Page
+                && length.CacheAfterViewport == length.CacheBeforeViewport
+                && (mode == GroupMode.None ? length.CacheBeforeViewport == 1 : length.CacheBeforeViewport is > 0 and < 1),
+                "Grouped view must limit offscreen work and restore the normal cache when grouping is disabled.");
         }
     }));
 
@@ -1284,6 +1394,53 @@ try
         Require(resets == 4 && CollectionViewUpdate.Count(view) == 2, "Collection replacement did not update the view once.");
     }));
 
+    await CheckAsync("grouped-subtab-order-filter-and-return", () => RunOnStaAsync(() =>
+    {
+        var today = DateTime.Today;
+        var rows = Enumerable.Range(0, 2400).Select(i =>
+        {
+            var name = $"Report{i % 1200:D5}_Part{i:D5}.txt";
+            return new FileEntry
+            {
+                Name = name, FullPath = Path.Combine(fixtures, name), Kind = "TXT",
+                IsDirectory = false, Size = i % 7, ModifiedAt = today.AddDays(-(i % 32)),
+                CreatedAt = today, AccessedAt = today
+            };
+        }).ToArray();
+        var state = new FileListState();
+        var view = (System.Windows.Data.ListCollectionView)state.ItemsView;
+        var prepared = new FileListGroupCache();
+        prepared.EnsureRepresentatives(rows, GroupMode.SimilarName, "Size", false, true);
+        foreach (var mode in new[] { GroupMode.SimilarName, GroupMode.Date, GroupMode.SimilarName })
+        {
+            using (view.DeferRefresh())
+            {
+                state.ReplaceItems(fixtures, rows, loadedStateId: mode.ToString(), reuseGroupCache: true,
+                    preparedGroups: state.LoadedStateId is null ? prepared : null);
+                var index = mode == GroupMode.SimilarName ? state.EnsureSimilarNameIndex() : null;
+                FileGroupHelper.ApplyGroupMode(state, mode, index);
+                state.ApplySort("Size", false, true, groupMode: mode);
+            }
+            Require(view.IsDataInGroupOrder, "The pane did not use group-ordered loading.");
+            if (mode == GroupMode.SimilarName)
+                Require(ReferenceEquals(prepared.SimilarNameIndex, state.SimilarNameIndex)
+                    && view.Groups!.Count == 1200, "Switching tabs rebuilt the index or split similar titles.");
+            foreach (var filtered in new[] { true, false })
+            {
+                view.Filter = filtered ? item => ((FileEntry)item).Size > 2 : null;
+                var groups = view.Groups!.Cast<System.Windows.Data.CollectionViewGroup>().ToList();
+                Require(groups.Select(group => group.Name).Distinct().Count() == groups.Count,
+                    "The same group appeared more than once.");
+                Require(groups.Sum(group => group.ItemCount) == rows.Count(row => !filtered || row.Size > 2)
+                    && groups.All(group => group.Items.Cast<FileEntry>().All(row =>
+                        Equals(group.Name, FileGroupHelper.GetGroupKey(row, mode, state.SimilarNameIndex)))),
+                    "Rows disappeared or moved to the wrong group after filtering.");
+            }
+        }
+        FileGroupHelper.ApplyGroupMode(state, GroupMode.None);
+        Require(!view.IsDataInGroupOrder && view.Groups is null, "Ungrouped view retained the group-order hint.");
+    }));
+
     await CheckAsync("subtab-group-cache-reuse-isolation-and-invalidation", () => RunOnStaAsync(() =>
     {
         var path = Path.Combine(fixtures, "retained-group.txt");
@@ -1671,6 +1828,68 @@ try
             "Legacy session lost its selection without an anchor.");
     }));
 
+    await CheckAsync("delete-updates-duplicate-tabs-and-hidden-workspaces", () => RunOnStaAsync(() =>
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(fixtures, "delete-tabs")).FullName;
+        FileEntry CreateEntry(string name)
+        {
+            var path = Path.Combine(folder, name);
+            File.WriteAllText(path, name);
+            return FileEntry.FromFileBasic(new FileInfo(path));
+        }
+        var first = CreateEntry("a.txt");
+        var second = CreateEntry("b.txt");
+        var keep = CreateEntry("keep.txt");
+        FileEntry[] snapshot = [first, second, keep];
+        var source = new FolderTab(folder);
+        var duplicate = new FolderTab(folder);
+        source.StoreItems(folder, snapshot);
+        duplicate.StoreItems(folder, snapshot);
+        duplicate.State.SelectedPaths = [second.FullPath, keep.FullPath];
+        duplicate.State.VerticalOffset = 42;
+        duplicate.State.FilterText = "txt";
+        var loadedAt = duplicate.LastLoadedAt;
+        var pane = new FolderPane("primary", [source, duplicate]);
+        pane.FileList.ReplaceItems(folder, snapshot, source.LastLoadedAt, source.Id);
+        pane.SelectionAnchorEntry = first;
+        var other = new FolderTab(folder + "-other");
+        other.StoreItems(other.Navigation.CurrentPath, []);
+        var otherItems = other.CachedItems;
+        var alias = folder.ToUpperInvariant() + Path.DirectorySeparatorChar;
+        var peer = new FolderTab(alias);
+        peer.StoreItems(alias, [keep, second, first]);
+        var hidden = new FolderPane("primary", [peer, other]);
+        hidden.FileList.ReplaceItems(alias, peer.CachedItems!, peer.LastLoadedAt, peer.Id);
+        Require(hidden.IsActiveStateLoaded, "Hidden workspace must start with a reusable list.");
+
+        var deleted = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { first.FullPath.ToUpperInvariant(), second.FullPath };
+        var visible = new HashSet<FolderPane> { pane };
+        TabOperationsService.ApplyDeletionToTabCaches([pane, hidden], visible, folder, deleted);
+        pane.FileList.RemoveItem(first);
+        pane.FileList.RemoveItem(second);
+        Require(pane.IsActiveStateLoaded && pane.SelectionAnchorEntry is null, "Source list was invalidated or retained its deleted anchor.");
+        Require(!hidden.IsActiveStateLoaded && peer.CachedItems!.SequenceEqual([keep]), "Hidden pane can reuse deleted rows.");
+        Require(ReferenceEquals(other.CachedItems, otherItems), "Unrelated folder cache was replaced.");
+        Require(ReferenceEquals(source.CachedItems, duplicate.CachedItems) && duplicate.LastLoadedAt == loadedAt,
+            "Shared snapshot was duplicated or marked freshly loaded.");
+        Require(duplicate.State.SelectedPaths.SequenceEqual([keep.FullPath]) && duplicate.State.VerticalOffset == 42
+            && duplicate.State.FilterText == "txt", "Deletion lost existing tab view state.");
+        foreach (var tab in new[] { duplicate, source })
+        {
+            pane.SelectedTabId = tab.Id;
+            pane.FileList.ReplaceItems(folder, tab.CachedItems!, tab.LastLoadedAt, tab.Id, reuseGroupCache: true);
+            Require(pane.Items.SequenceEqual([keep]), "Switching tabs resurrected a deleted file.");
+        }
+
+        peer.MarkPendingExternalChange();
+        deleted.Clear();
+        deleted.Add(keep.FullPath);
+        TabOperationsService.ApplyDeletionToTabCaches([pane, hidden], visible, folder, deleted);
+        Require(source.CachedItems is { Count: 0 } && duplicate.CachedItems is { Count: 0 }
+            && peer.CachedItems is { Count: 0 } && peer.State.HasPendingExternalChange,
+            "Last deletion lost the empty snapshot or discarded a pending external change.");
+    }));
+
     await CheckAsync("explicit-folder-open-reuses-pane-tab-and-view", () => RunOnStaAsync(() =>
     {
         var start = new FolderTab(@"C:\Work");
@@ -1783,6 +2002,111 @@ try
             throw new InvalidOperationException("Missing source accepted.");
         }
         catch (FileNotFoundException) { }
+    });
+
+    await CheckAsync("shell-properties-merge-files-and-folders-in-one-selection", () => RunOnStaAsync(() =>
+    {
+        var parent = Directory.CreateDirectory(Path.Combine(fixtures, "property-group")).FullName;
+        var folder = Directory.CreateDirectory(Path.Combine(parent, "folder")).FullName;
+        var file = Path.Combine(parent, "sample file.txt");
+        File.WriteAllText(file, "sample");
+        File.WriteAllText(Path.Combine(folder, "nested.txt"), "nested");
+        var singles = new List<string>();
+        var merged = 0;
+        void ShowMultiple(System.Runtime.InteropServices.ComTypes.IDataObject data)
+        {
+            merged++;
+            var selection = new System.Windows.DataObject(data);
+            Require(selection.GetDataPresent("Shell IDList Array", false), "No shell ID list in the merged selection.");
+            var files = selection.GetFileDropList().Cast<string>();
+            Require(files.Order().SequenceEqual(new[] { file, folder }.Order()),
+                "The Shell must receive the original file and folder together.");
+        }
+        PumpDispatcherUntilComplete(ShellPropertySelection.ShowAsync([], singles.Add, ShowMultiple));
+        PumpDispatcherUntilComplete(ShellPropertySelection.ShowAsync([file], singles.Add, ShowMultiple));
+        PumpDispatcherUntilComplete(ShellPropertySelection.ShowAsync([file, folder], singles.Add, ShowMultiple));
+        Require(singles.SequenceEqual(new[] { file }) && merged == 1, "Unexpected number of property sheets.");
+    }));
+
+    await CheckAsync("operation-controller-rename-preserves-create-and-failed-transfer-undo", async () =>
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(fixtures, "controller-create")).FullName;
+        var other = Directory.CreateDirectory(Path.Combine(fixtures, "controller-other")).FullName;
+        var operations = new FileOperationController();
+        var created = await operations.CreateAsync(folder, "draft", ".txt", false);
+        var renamed = Path.Combine(folder, "final.txt");
+        await operations.RenameAsync(created, renamed, false);
+        var undo = operations.Undo.LastAction;
+        Require(undo is FileOperationUndoAction { Kind: UndoOperationKind.Create, Items.Count: 1 } action
+            && action.Items[0].CurrentPath == renamed && File.Exists(renamed) && !File.Exists(created),
+            "A create followed by rename must remain a single undo step.");
+        var result = await operations.TransferAsync(IntPtr.Zero, [new(renamed, "final.txt", false)], other,
+            PendingFileOperationKind.Copy, (_, _) => false);
+        Require(result is null && Directory.GetFiles(other).Length == 0 && operations.Undo.LastAction == undo,
+            "Declining a copy changed files or lost the previous undo action.");
+        try
+        {
+            await operations.TransferAsync(IntPtr.Zero, [new(created, "draft.txt", false)], other, PendingFileOperationKind.Move);
+            throw new InvalidOperationException("Missing source was accepted for a move.");
+        }
+        catch (FileNotFoundException) { }
+        Require(operations.Undo.LastAction == undo && File.Exists(renamed), "Failed preflight cleared undo.");
+    });
+
+    await CheckAsync("operation-controller-self-copy-records-whole-batch", async () =>
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(fixtures, "controller-copy")).FullName;
+        var operations = new FileOperationController();
+        var items = new[] { "a.txt", "b.txt" }.Select(name =>
+        {
+            var path = Path.Combine(folder, name);
+            File.WriteAllText(path, name);
+            return new FileTransferItem(path, name, false);
+        }).ToArray();
+        var result = await operations.TransferAsync(IntPtr.Zero, items, folder + Path.DirectorySeparatorChar,
+            PendingFileOperationKind.Copy, (_, _) => throw new InvalidOperationException("Unexpected copy prompt."));
+        Require(result is { CanUndo: true, ExecutedTargets.Count: 2, SelfCopyError: null }
+            && result.ExecutedTargets.Select(File.ReadAllText).SequenceEqual(items.Select(i => i.Name))
+            && Directory.GetFiles(folder).Length == 4
+            && operations.Undo.LastAction is FileOperationUndoAction { Kind: UndoOperationKind.Copy, Items.Count: 2 },
+            "Copying into the source directory lost file contents or batch undo.");
+    });
+
+    await CheckAsync("self-copy-stops-at-first-error-and-reports-only-completed-files", async () =>
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(fixtures, "partial-self-copy")).FullName;
+        var first = Path.Combine(folder, "first.txt");
+        var last = Path.Combine(folder, "last.txt");
+        File.WriteAllText(first, "original");
+        File.WriteAllText(last, "untouched");
+        var result = await FileSystemOperations.CopySelfMultipleAsync(
+            [first, Path.Combine(folder, "missing.txt"), last], folder);
+        Require(result.Error is IOException && result.ExecutedPaths.Count == 1,
+            "A partial copy must report its first failure and the completed prefix.");
+        Require(result.ExecutedPaths[0] != first && File.ReadAllText(result.ExecutedPaths[0]) == "original"
+            && File.ReadAllText(first) == "original" && File.ReadAllText(last) == "untouched"
+            && Directory.GetFiles(folder).Length == 3, "A source changed or copying continued after failure.");
+    });
+
+    await CheckAsync("partial-move-keeps-unmoved-items-and-checks-later-paths", async () =>
+    {
+        var src = Directory.CreateDirectory(Path.Combine(fixtures, "partial-source")).FullName;
+        var dest = Directory.CreateDirectory(Path.Combine(fixtures, "partial-target")).FullName;
+        var paths = new[] { Path.Combine(src, "first.txt"), Path.Combine(src, "skip.txt"), Path.Combine(src, "last") };
+        File.WriteAllText(paths[0], "first");
+        File.WriteAllText(paths[1], "skip");
+        Directory.CreateDirectory(paths[2]);
+        File.WriteAllText(Path.Combine(dest, "skip.txt"), "existing");
+        var items = FileOperationService.ReadTransferItems(paths)!;
+        var (targets, _) = await FileOperationService.PrepareTransferAsync(items, dest, copy: false);
+        File.Move(paths[0], targets[0]);
+        var moved = FileTransferResultService.VerifyMoves(items, targets);
+        Require(moved.Count == 1 && moved[0].OriginalPath == paths[0], "Counted an unmoved source as moved.");
+        Directory.Move(paths[2], targets[2]);
+        moved = FileTransferResultService.VerifyMoves(items, targets);
+        Require(moved.Select(m => m.CurrentPath).SequenceEqual([targets[0], targets[2]]),
+            "Skipped source hid a later successful folder move.");
+        Require(File.ReadAllText(paths[1]) == "skip" && File.ReadAllText(targets[1]) == "existing", "Unexpected overwrite.");
     });
 
     await CheckAsync("drag-feedback-path-rules-without-disk-access", () =>
@@ -1904,6 +2228,22 @@ try
         service.SetWatchedFolders([]);
         await Task.Delay(500);
         Require(service.CurrentPaths.Count == 0, "Removed folder was watched again.");
+    });
+
+    await CheckAsync("filter-delay-uses-unfiltered-size-and-coalesces-clearing", async () =>
+    {
+        var normal = PaneFilterDelay.GetDelayMilliseconds("mp4", GroupMode.None, 2678);
+        var small = PaneFilterDelay.GetDelayMilliseconds("mp4", GroupMode.Date, 499);
+        var grouped = PaneFilterDelay.GetDelayMilliseconds("mp4", GroupMode.SimilarName, 500);
+        var clear = PaneFilterDelay.GetDelayMilliseconds("", GroupMode.SimilarName, 2678);
+        Require(0 < clear && clear < normal && small == normal && normal < grouped && grouped < 300,
+            "Clearing, ordinary typing and expensive grouped updates need distinct delays.");
+        var delay = new PaneFilterDelay();
+        var applied = new List<string>();
+        var typing = delay.ScheduleAsync(grouped, () => applied.Add("mp4"));
+        var clearing = delay.ScheduleAsync(clear, () => applied.Add(""));
+        await Task.WhenAll(typing, clearing);
+        Require(applied.SequenceEqual(new[] { "" }), "An earlier edit reapplied a filter after clearing.");
     });
 
     await CheckAsync("filter-delay-isolated-per-pane", async () =>

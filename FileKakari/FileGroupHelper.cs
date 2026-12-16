@@ -162,6 +162,7 @@ internal static class FileGroupHelper
         }
 
         PerfLog.WriteVerbose($"apply-group-mode mode={mode} previousMode={currentMode} hasIndex={groupIndex != null}");
+        listCollectionView.IsDataInGroupOrder = false;
         listCollectionView.GroupDescriptions.Clear();
         if (mode != GroupMode.None)
         {
@@ -176,6 +177,12 @@ internal static class FileGroupHelper
         // WPF forbids changing VirtualizationMode after the items host has measured.
         // Both grouped and ungrouped views keep the Recycling mode set in XAML.
         VirtualizingPanel.SetIsVirtualizingWhenGrouping(listView, true);
+        // Tiny groups can allocate an expander and a nested panel for every row.
+        // Keep a few rows of overscan instead of building two extra pages.
+        // WPF can coerce Pixel to Item before grouping is active. Page works
+        // across the transition and adapts to the height of the pane.
+        VirtualizingPanel.SetCacheLengthUnit(listView, VirtualizationCacheLengthUnit.Page);
+        VirtualizingPanel.SetCacheLength(listView, new VirtualizationCacheLength(mode == GroupMode.None ? 1 : 0.125));
     }
 
     public static void ApplyGroupMode(ListView? listView, GroupMode mode, SimilarNameGroupIndex? groupIndex = null)

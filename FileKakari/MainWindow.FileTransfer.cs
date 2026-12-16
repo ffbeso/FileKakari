@@ -5,6 +5,10 @@ namespace FileKakari;
 
 public partial class MainWindow
 {
+    // A drop has already been accepted by WPF. Keep its paths and destination
+    // while the preceding drop finishes refreshing its source and target panes.
+    private readonly SemaphoreSlim _fileDropGate = new(1, 1);
+
     private async Task DropFileItemsAsync(
         IReadOnlyList<FileDragItem> dragItems,
         string targetDirectory,
@@ -14,6 +18,27 @@ public partial class MainWindow
         FolderTab? refreshTab = null)
     {
         refreshPane ??= GetNormalFolderPane();
+        await _fileDropGate.WaitAsync();
+        try
+        {
+            if (_isClosingForSave) return;
+            await ProcessFileDropAsync(dragItems, targetDirectory, operationKind,
+                confirmNonSelfCopy, refreshPane, refreshTab);
+        }
+        finally
+        {
+            _fileDropGate.Release();
+        }
+    }
+
+    private async Task ProcessFileDropAsync(
+        IReadOnlyList<FileDragItem> dragItems,
+        string targetDirectory,
+        PendingFileOperationKind operationKind,
+        bool confirmNonSelfCopy,
+        FolderPane? refreshPane,
+        FolderTab? refreshTab)
+    {
         IReadOnlyList<FileTransferItem>? operationItems;
         if (dragItems[0].IsExternal)
         {
@@ -64,144 +89,32 @@ public partial class MainWindow
             return new List<string>();
         }
 
-        if (_isFileOperationInProgress) return [];
+        if (_isClosingForSave || _isFileOperationInProgress) return [];
         _isFileOperationInProgress = true;
 
         try
         {
             var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-            var sourcePaths = items.Select(item => item.SourcePath).ToList();
-
-            int errorCode = 0;
-            bool userAborted = false;
-            bool isSelfCopy = operationKind == PendingFileOperationKind.Copy
-                && items.Count > 0
-                && items.All(item => {
-                    var itemDir = Path.GetDirectoryName(item.SourcePath);
-                    return !string.IsNullOrEmpty(itemDir)
-                        && string.Equals(
-                            NormalizePathForComparison(itemDir),
-                            NormalizePathForComparison(targetDirectory),
-                            StringComparison.OrdinalIgnoreCase);
-                });
-
-            if (operationKind == PendingFileOperationKind.Copy
-                && confirmNonSelfCopy
-                && !isSelfCopy
-                && !ConfirmDragCopy(items.Count, targetDirectory))
+            var result = await _fileOperations.TransferAsync(hwnd, items, targetDirectory, operationKind,
+                confirmNonSelfCopy ? ConfirmDragCopy : null);
+            if (result is null) return [];
+            var (sourcePaths, executedTargets, canUndo, errorCode, userAborted, selfError) = result;
+            if (selfError is not null || (operationKind == PendingFileOperationKind.Copy && errorCode != 0))
             {
-                return new List<string>();
-            }
-
-            var (resolvedTargetPaths, existingTargets) = await FileOperationService.PrepareTransferAsync(
-                items, targetDirectory, operationKind == PendingFileOperationKind.Copy && !isSelfCopy);
-
-            // Shell may have changed some files even when it reports cancellation or failure.
-            _undoService.Clear();
-            bool canUndo = false;
-            List<string> executedTargets;
-
-            if (isSelfCopy)
-            {
-                var (selfExecuted, selfError) = await _fileOperationService.CopySelfMultipleAsync(sourcePaths, targetDirectory);
-                executedTargets = selfExecuted;
-                if (selfError is not null)
-                {
-                    if (executedTargets.Count == 0)
-                    {
-                        var failedMessage = _text.Format("PasteFailedPrefix", selfError.Message);
-                        if (statusContext is not null)
-                        {
-                            SetFileOperationStatus(statusContext, failedMessage);
-                        }
-                        else
-                        {
-                            SetNormalStatusText(failedMessage);
-                        }
-                        MessageBox.Show(this, selfError.Message, _text.Get("PasteFailedTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
-                        return new List<string>();
-                    }
-                    else
-                    {
-                        var partialMessage = _text.Format("PasteFailedPrefix", selfError.Message);
-                        if (statusContext is not null)
-                        {
-                            SetFileOperationStatus(statusContext, partialMessage);
-                        }
-                        else
-                        {
-                            SetNormalStatusText(partialMessage);
-                        }
-                        MessageBox.Show(this, selfError.Message, _text.Get("PasteFailedTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
-                    }
-                }
-            }
-            else
-            {
-                if (operationKind == PendingFileOperationKind.Copy)
-                {
-                    (errorCode, userAborted) = await _fileOperationService.CopyMultipleToPathsAsync(hwnd, sourcePaths, resolvedTargetPaths);
-                    executedTargets = resolvedTargetPaths;
-                }
+                var message = selfError?.Message ?? $"Shell operation failed (Error: {errorCode})";
+                var failedMessage = _text.Format("PasteFailedPrefix", message);
+                if (statusContext is not null)
+                    SetFileOperationStatus(statusContext, failedMessage);
                 else
-                {
-                    (errorCode, userAborted) = await _fileOperationService.MoveMultipleAsync(hwnd, sourcePaths, targetDirectory);
-                    executedTargets = resolvedTargetPaths;
-                }
-
-                if (errorCode != 0)
-                {
-                    var failedMessage = _text.Format("PasteFailedPrefix", $"Shell operation failed (Error: {errorCode})");
-                    if (statusContext is not null)
-                    {
-                        SetFileOperationStatus(statusContext, failedMessage);
-                    }
-                    else
-                    {
-                        SetNormalStatusText(failedMessage);
-                    }
-                    return new List<string>();
-                }
+                    SetNormalStatusText(failedMessage);
+                if (selfError is null) return [];
+                MessageBox.Show(this, message, _text.Get("PasteFailedTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
+                if (executedTargets.Count == 0) return [];
             }
 
-            if (errorCode == 0 && !userAborted)
-            {
-                var undoItems = await Task.Run(() =>
-                {
-                    var verified = new List<UndoFileOperationItem>();
-                    for (var i = 0; i < items.Count && i < executedTargets.Count; i++)
-                    {
-                        var item = items[i];
-                        var target = executedTargets[i];
-                        if (!isSelfCopy && existingTargets.Contains(target)) break;
-                        var undoItem = new UndoFileOperationItem(item.SourcePath, target, item.IsDirectory);
-                        if (operationKind == PendingFileOperationKind.Copy)
-                        {
-                            undoItem = undoItem.CaptureForDeletion();
-                            if (undoItem.Snapshot is not { } snapshot) break;
-                            if (!item.IsDirectory)
-                            {
-                                var source = new FileInfo(item.SourcePath);
-                                if (!source.Exists || source.Length != snapshot.Length ||
-                                    Math.Abs((snapshot.WrittenUtc - source.LastWriteTimeUtc).TotalSeconds) >= 2)
-                                    break;
-                            }
-                        }
-                        else if (item.IsDirectory
-                            ? !Directory.Exists(target) || Directory.Exists(item.SourcePath)
-                            : !File.Exists(target) || File.Exists(item.SourcePath))
-                        {
-                            break;
-                        }
-                        verified.Add(undoItem);
-                    }
-                    return verified;
-                });
-                canUndo = _undoService.RecordTransfer(
-                    operationKind == PendingFileOperationKind.Copy ? UndoOperationKind.Copy : UndoOperationKind.Move,
-                    items.Count, undoItems);
-            }
-
+            var incompleteMove = operationKind == PendingFileOperationKind.Move
+                && (errorCode != 0 || executedTargets.Count != items.Count);
+            var completed = !userAborted && !incompleteMove;
             var operationStatus = operationKind == PendingFileOperationKind.Copy
                 ? _text.Format("CopiedMultiple", executedTargets.Count)
                 : _text.Format("MovedMultiple", executedTargets.Count);
@@ -218,7 +131,7 @@ public partial class MainWindow
                     includeSourceDirectories: operationKind == PendingFileOperationKind.Move);
                 var revealTargets = reloadPlan.RevealTargetPaths;
 
-                if (operationKind == PendingFileOperationKind.Move && !userAborted)
+                if (operationKind == PendingFileOperationKind.Move && completed)
                 {
                     SynchronizeMovedSourcePaneItems(sourcePaths, reloadPlan.TargetDirectory);
                 }
@@ -234,7 +147,7 @@ public partial class MainWindow
                     if (string.Equals(NormalizePathForComparison(path), NormalizePathForComparison(reloadPlan.TargetDirectory), StringComparison.OrdinalIgnoreCase)
                         && preferredPane is not null
                         && revealTargets.Count > 0
-                        && !userAborted)
+                        && completed)
                     {
                         var didReveal = await ReloadFolderPanesShowingPathAsync(path, preferredPane, FileListRestorePolicy.RevealAndSelectPaths, revealTargets);
                         if (didReveal)
@@ -249,9 +162,15 @@ public partial class MainWindow
                 }
 
                 // Restore/focus selection only if the operation completed fully without user abort.
-                if (!userAborted && preferredPane is not null)
+                if (completed && preferredPane?.ActiveTab is { } displayedTab
+                    && (refreshTab is null || ReferenceEquals(refreshTab, displayedTab))
+                    && WorkspacePathService.IsSamePath(displayedTab.Navigation.CurrentPath, targetDirectory))
                 {
-                    _statusSummaryCoordinator.StatusMessagePrefix = operationStatus;
+                    var workspacePane = IsWorkspaceDisplayPane(preferredPane);
+                    if (workspacePane)
+                        preferredPane.FileList.StatusMessagePrefix = operationStatus;
+                    else if (ReferenceEquals(preferredPane, GetNormalFolderPane()))
+                        _statusSummaryCoordinator.StatusMessagePrefix = operationStatus;
                     if (!revealAndSelectExecuted)
                     {
                         SelectItemsInPaneByPaths(preferredPane, revealTargets);
@@ -264,20 +183,18 @@ public partial class MainWindow
 
                     _performanceLogger.Write($"file-transfer-reveal target=\"{reloadPlan.TargetDirectory}\" requested={executedTargets.Count} distinct={revealTargets.Count} paneId=\"{preferredPane.Id}\" policyApplied={revealAndSelectExecuted}");
 
-                    if (ReferenceEquals(preferredPane, _primaryPaneGroup))
+                    if (workspacePane)
+                        UpdateWorkspacePaneStatusAsync(preferredPane, GetSelectedWorkspacePaneEntries(preferredPane));
+                    else if (ReferenceEquals(preferredPane, GetNormalFolderPane()))
                     {
                         RefreshCurrentFolderSummary();
                         UpdateNavigationButtons();
-                    }
-                    else
-                    {
-                        UpdateWorkspacePaneStatus(preferredPane);
                     }
                 }
             }
             else
             {
-                if (!userAborted)
+                if (completed)
                 {
                     if (statusContext is not null)
                     {
@@ -290,7 +207,13 @@ public partial class MainWindow
                 }
             }
 
-            return userAborted ? new List<string>() : executedTargets;
+            if (incompleteMove && (!userAborted || executedTargets.Count > 0))
+            {
+                var message = _text.Format("MoveIncomplete", executedTargets.Count, items.Count);
+                if (errorCode != 0) message += $" (0x{errorCode:X})";
+                MessageBox.Show(this, message, _text.Get("MoveIncompleteTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            return completed ? executedTargets : [];
         }
         catch (Exception ex)
         {

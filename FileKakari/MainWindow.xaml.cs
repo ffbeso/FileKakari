@@ -40,7 +40,7 @@ public partial class MainWindow : Window
     private int _workspaceSwitchRestoreDepth;
     private readonly HashSet<string> _activeWorkspaceRestoreKeys = new(StringComparer.Ordinal);
     private readonly DevListPerfOptions _devListPerfOptions = DevListPerfOptions.FromEnvironment();
-    private readonly FileOperationService _fileOperationService = new();
+    private readonly FileOperationController _fileOperations = new();
     private readonly SettingsService _settingsService;
     private readonly SessionStateService _sessionStateService;
     private readonly UserCommandService _userCommandService;
@@ -71,7 +71,6 @@ public partial class MainWindow : Window
     private SelectionInteractionController _selectionInteraction = null!;
     private ScrollBehaviorService _scrollBehavior = null!;
     private readonly FileService _fileService;
-    private readonly UndoService _undoService;
     private readonly WorkspaceSessionFactory _workspaceSessionFactory;
     private FolderPaneController _folderPaneController = null!;
     private WorkspacePaneUiController _workspacePaneUiController = null!;
@@ -552,7 +551,6 @@ public partial class MainWindow : Window
             WorkspacePaneRail,
             WorkspaceSplitGrid,
             ItemsListHost);
-        _undoService = new UndoService(_fileOperationService);
         var effectiveStartTabs = _devListPerfOptions.SessionRestoreEnabled
             ? startTabs
             : Array.Empty<SessionTabState>();

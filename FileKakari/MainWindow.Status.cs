@@ -154,16 +154,21 @@ public partial class MainWindow
 
     private void UpdateWorkspacePaneStatusAsync(FolderPane pane, IReadOnlyList<FileEntry> selectedEntries)
     {
-        _folderPaneController.UpdateStatusAsync(pane, selectedEntries);
+        _ = _folderPaneController.UpdateStatusAsync(pane, selectedEntries);
     }
+
+    private bool IsOperationViewCurrent(FileOperationContext context) =>
+        ReferenceEquals(context.Pane.ActiveTab, context.Tab)
+        && WorkspacePathService.IsSamePath(context.Tab.Navigation.CurrentPath, context.CurrentPath)
+        && (context.IsWorkspace ? IsWorkspaceDisplayPane(context.Pane) : ReferenceEquals(context.Pane, GetNormalFolderPane()));
 
     private void SetFileOperationStatus(FileOperationContext context, string text)
     {
-        SetNormalStatusText(text);
+        if (!IsOperationViewCurrent(context)) return;
         if (context.IsWorkspace)
-        {
             context.Pane.FileList.StatusText = text;
-        }
+        else
+            SetNormalStatusText(text);
     }
 
     private void ShowDisconnectedStatus()

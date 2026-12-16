@@ -58,6 +58,43 @@ internal sealed class TabOperationsService
         }
     }
 
+    internal static void ApplyDeletionToTabCaches(
+        IEnumerable<FolderPane> panes, IReadOnlySet<FolderPane> displayedPanes,
+        string folderPath, IReadOnlySet<string> deletedPaths)
+    {
+        var folder = FolderKey(folderPath);
+        if (folder is null) return;
+        bool Matches(string? path) => string.Equals(folder, FolderKey(path), StringComparison.OrdinalIgnoreCase);
+
+        // Duplicated tabs can share a snapshot. Filter it once without changing its load time.
+        var replacements = new Dictionary<IReadOnlyList<FileEntry>, IReadOnlyList<FileEntry>>(ReferenceEqualityComparer.Instance);
+        foreach (var pane in panes)
+        {
+            foreach (var tab in pane.Tabs)
+            {
+                var state = tab.State;
+                if (state.CachedItems is { } items && Matches(state.CachedPath))
+                {
+                    if (!replacements.TryGetValue(items, out var remaining))
+                    {
+                        remaining = items.Where(item => !deletedPaths.Contains(item.FullPath)).ToArray();
+                        replacements.Add(items, remaining);
+                    }
+                    state.CachedItems = remaining;
+                }
+
+                if (state.SelectedPaths.Count > 0 && Matches(state.CurrentPath))
+                    state.SelectedPaths = state.SelectedPaths.Where(path => !deletedPaths.Contains(path)).ToArray();
+            }
+
+            // A hidden workspace can otherwise reuse its old live list and skip cache restoration.
+            if (!displayedPanes.Contains(pane) && Matches(pane.FileList.LoadedPath))
+                pane.FileList.LastLoadedAt = null;
+            if (pane.SelectionAnchorEntry is { } anchor && deletedPaths.Contains(anchor.FullPath))
+                pane.SelectionAnchorEntry = null;
+        }
+    }
+
     public string ResolveNewTabPath(string? requestedPath, string activePath)
     {
         if (SpecialLocationService.IsSpecialUri(requestedPath ?? ""))

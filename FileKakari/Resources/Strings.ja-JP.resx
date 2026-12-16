@@ -73,6 +73,8 @@
   <data name="FilterPlaceholder" xml:space="preserve"><value>フィルタ</value></data>
   <data name="StatusFolderSummary" xml:space="preserve"><value>総件数 {0:N0} 件</value></data>
   <data name="StatusFilterSummary" xml:space="preserve"><value>{0:N0} / {1:N0} 件 表示中  フィルター: {2}</value></data>
+  <data name="SubTabSwitching" xml:space="preserve"><value>タブを切り替えています…</value></data>
+  <data name="SubTabElapsed" xml:space="preserve"><value>切替 {0:N0} ms</value></data>
   <data name="StatusSelectionSummary" xml:space="preserve"><value>選択 {0:N0} 件, {1}</value></data>
   <data name="StatusPcSummary" xml:space="preserve"><value>ドライブ {0:N0} 件, 空き {1} / 総容量 {2}</value></data>
   <data name="DeletedMultiple" xml:space="preserve"><value>{0:N0} 件を削除しました。</value></data>
@@ -120,6 +122,8 @@
   <data name="CopiedTo" xml:space="preserve"><value>{0} にコピーしました</value></data>
   <data name="MovedTo" xml:space="preserve"><value>{0} に移動しました</value></data>
   <data name="CopiedMultiple" xml:space="preserve"><value>{0:N0} 件をコピーしました。</value></data>
+  <data name="MoveIncompleteTitle" xml:space="preserve"><value>移動が完了しませんでした</value></data>
+  <data name="MoveIncomplete" xml:space="preserve"><value>{1:N0} 件のうち、移動を確認できたのは {0:N0} 件です。移動元と移動先を確認してください。</value></data>
   <data name="MovedMultiple" xml:space="preserve"><value>{0:N0} 件を移動しました。</value></data>
   <data name="MultipleItems" xml:space="preserve"><value>{0:N0} 件</value></data>
   <data name="UndoComplete" xml:space="preserve"><value>元に戻しました。</value></data>
@@ -215,6 +219,7 @@
   <data name="SettingsOpenFolderFailedTitle" xml:space="preserve"><value>設定フォルダを開けませんでした</value></data>
   <data name="SettingsOpenThemesFolder" xml:space="preserve"><value>テーマフォルダを開く</value></data>
   <data name="SettingsOpenThemesFolderFailedTitle" xml:space="preserve"><value>テーマフォルダを開けませんでした</value></data>
+  <data name="SettingsOpenGitHubFailedTitle" xml:space="preserve"><value>GitHubを開けませんでした</value></data>
   <data name="SettingsSave" xml:space="preserve"><value>保存</value></data>
   <data name="SettingsCancel" xml:space="preserve"><value>キャンセル</value></data>
   <data name="WorkspaceMenuOpen" xml:space="preserve"><value>Workspaceとして開く...</value></data>

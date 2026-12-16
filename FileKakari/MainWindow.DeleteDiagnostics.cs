@@ -109,8 +109,8 @@ public partial class MainWindow
         var scrollViewer = listView is null ? null : FindVisualChild<ScrollViewer>(listView);
         var currentPath = (view.CurrentItem as FileEntry)?.FullPath ?? "";
         var selectedPaths = listView?.SelectedItems.OfType<FileEntry>().Select(item => item.FullPath).ToList() ?? [];
-        var realizedContainers = listView?.Items.OfType<FileEntry>()
-            .Count(item => listView.ItemContainerGenerator.ContainerFromItem(item) is ListViewItem) ?? 0;
+        var realizedContainers = listView is null ? 0 : FileListRangeSelectionHelper.EnumerateRealizedRows(listView)
+            .Count(row => row.Content is FileEntry && ItemsControl.ItemsControlFromItemContainer(row) == listView);
         var collectionView = view as ListCollectionView;
         var deleteRestoreState = pane.FileList.PendingDeleteScrollRestoreState;
         var anchorState = deleteRestoreState?.AnchorState
@@ -120,7 +120,7 @@ public partial class MainWindow
         _performanceLogger.Write(
             $"delete-flow flowId={flowId} stage={stage} paneId={pane.Id} stateId={pane.ActiveTabState?.Id ?? ""} " +
             $"path=\"{EscapeDeleteDiagnosticValue(pane.CurrentPath)}\" changedPath=\"{EscapeDeleteDiagnosticValue(changedPath ?? "")}\" " +
-            $"groupMode={pane.ActiveTabState?.GroupMode.ToString() ?? "none"} sourceCount={sourceCount} viewCount={view.Cast<object>().Count()} " +
+            $"groupMode={pane.ActiveTabState?.GroupMode.ToString() ?? "none"} sourceCount={sourceCount} viewCount={CollectionViewUpdate.Count(view)} " +
             $"groupDescriptions={collectionView?.GroupDescriptions.Count ?? -1} groups={collectionView?.Groups?.Count ?? 0} " +
             $"sortDescriptions={view.SortDescriptions.Count} hasCustomSort={collectionView?.CustomSort is not null} " +
             $"currentPosition={view.CurrentPosition} currentPath=\"{EscapeDeleteDiagnosticValue(currentPath)}\" " +

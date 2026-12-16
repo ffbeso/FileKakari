@@ -123,8 +123,9 @@ public partial class MainWindow
         else if (targetListView.DataContext is FolderPane pane)
         {
             SimilarNameGroupIndex? groupIndex = mode == GroupMode.SimilarName ? pane.FileList.EnsureSimilarNameIndex() : null;
-            pane.FileList.ApplySort(targetState.SortColumn, targetState.SortAscending, _settingsService.Settings.SortFoldersFirst, null, mode);
+            using var refresh = pane.FileList.ItemsView.DeferRefresh();
             FileGroupHelper.ApplyGroupMode(targetListView, mode, groupIndex);
+            pane.FileList.ApplySort(targetState.SortColumn, targetState.SortAscending, _settingsService.Settings.SortFoldersFirst, null, mode);
         }
 
         if (ReferenceEquals(targetListView, ItemsList))
@@ -174,27 +175,22 @@ public partial class MainWindow
 
     private async Task ShowPropertiesAsync(IReadOnlyList<FileEntry> entries)
     {
-        foreach (var entry in entries)
+        var paths = entries.Select(entry => entry.FullPath).ToArray();
+        try
         {
-            try
-            {
-                if (!File.Exists(entry.FullPath) && !Directory.Exists(entry.FullPath))
-                {
-                    StatusText.Text = _text.Get("OpenFailedMissing");
-                    return;
-                }
-
-                ShellItemActions.ShowProperties(this, entry.FullPath);
-            }
-            catch (Exception ex)
-            {
-                StatusText.Text = _text.Format("PropertiesFailedPrefix", ex.Message);
-                MessageBox.Show(this, ex.Message, _text.Get("PropertiesFailedTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
+            await ShellPropertySelection.ShowAsync(paths,
+                path => ShellItemActions.ShowProperties(this, path),
+                ShellPropertySelection.ShowMerged);
         }
-
-        await Task.CompletedTask;
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            StatusText.Text = _text.Get("OpenFailedMissing");
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = _text.Format("PropertiesFailedPrefix", ex.Message);
+            MessageBox.Show(this, ex.Message, _text.Get("PropertiesFailedTitle"), MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     private async Task ShowNativeShellContextMenuAsync(FileEntry? clickedEntry, Point position)

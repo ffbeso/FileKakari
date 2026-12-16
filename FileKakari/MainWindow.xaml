@@ -11,6 +11,8 @@
     <Window.Resources>
         <local:PaneCountToColumnsConverter x:Key="PaneCountToColumnsConverter" />
         <local:ObjectsEqualConverter x:Key="ObjectsEqualConverter" />
+        <!-- Both group templates start expanded until their ListView ancestor is available.
+             Measuring just the headers first makes WPF realize many offscreen groups at once. -->
         <local:GroupCollapseConverter x:Key="GroupCollapseConverter" />
 
         <ContextMenu x:Key="GroupHeaderContextMenu">
@@ -823,7 +825,7 @@
                                             <Expander Style="{StaticResource FileGroupExpanderStyle}"
                                                       local:MainWindow.TrackCollapse="True">
                                                 <Expander.IsExpanded>
-                                                    <MultiBinding Converter="{StaticResource GroupCollapseConverter}" Mode="OneWay">
+                                                    <MultiBinding Converter="{StaticResource GroupCollapseConverter}" Mode="OneWay" FallbackValue="True">
                                                         <Binding Path="Name" />
                                                         <Binding Path="(local:MainWindow.GroupCollapseTabState)" RelativeSource="{RelativeSource AncestorType={x:Type ListView}}" />
                                                         <Binding Path="(local:MainWindow.GroupCollapseTabState).GroupCollapseRevision" RelativeSource="{RelativeSource AncestorType={x:Type ListView}}" />
@@ -2099,7 +2101,7 @@
                                                                     <Expander Style="{StaticResource FileGroupExpanderStyle}"
                                                                               local:MainWindow.TrackCollapse="True">
                                                                         <Expander.IsExpanded>
-                                                                            <MultiBinding Converter="{StaticResource GroupCollapseConverter}" Mode="OneWay">
+                                                                            <MultiBinding Converter="{StaticResource GroupCollapseConverter}" Mode="OneWay" FallbackValue="True">
                                                                                 <Binding Path="Name" />
                                                                                 <Binding Path="(local:MainWindow.GroupCollapseTabState)" RelativeSource="{RelativeSource AncestorType={x:Type ListView}}" />
                                                                                 <Binding Path="(local:MainWindow.GroupCollapseTabState).GroupCollapseRevision" RelativeSource="{RelativeSource AncestorType={x:Type ListView}}" />

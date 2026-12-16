@@ -16,7 +16,8 @@ internal sealed class StatusSummaryService
         string? statusMessagePrefix,
         IReadOnlyList<FileEntry> selectedEntries,
         string? selectedSizeText,
-        long? elapsedMs = null)
+        long? elapsedMs = null,
+        System.Diagnostics.Stopwatch? subTabTimer = null)
     {
         var parts = new List<string>();
         if (!string.IsNullOrWhiteSpace(statusMessagePrefix))
@@ -30,7 +31,11 @@ internal sealed class StatusSummaryService
             parts.Add(_text.Format("StatusSelectionSummary", selectedEntries.Count, selectedSizeText ?? "..."));
         }
 
-        if (elapsedMs is { } ms)
+        if (subTabTimer is { IsRunning: false })
+        {
+            parts.Add(_text.Format("SubTabElapsed", subTabTimer.ElapsedMilliseconds));
+        }
+        else if (subTabTimer is null && elapsedMs is { } ms)
         {
             parts.Add($"{ms:N0} ms");
         }

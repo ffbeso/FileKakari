@@ -35,6 +35,7 @@ public sealed class FileListState : INotifyPropertyChanged
     public AnchorScrollState? PendingAnchorScrollState { get; set; }
     public bool IsPublishingItems { get; set; }
     public long LoadGeneration => _loadGeneration;
+    internal System.Diagnostics.Stopwatch? SubTabTimer { get; set; }
     public OperationSuppression ViewStateSyncSuppression { get; } = new();
     public bool HasPublicationInteraction { get; internal set; }
 
@@ -207,20 +208,25 @@ public sealed class FileListState : INotifyPropertyChanged
         }
     }
 
+    internal long StatusVersion { get; private set; }
+
     public string StatusText
     {
         get => _statusText;
-        set
-        {
-            var normalized = value ?? "";
-            if (string.Equals(_statusText, normalized, StringComparison.Ordinal))
-            {
-                return;
-            }
+        set => SetStatus(text: value);
+    }
 
+    internal long SetStatus(string text)
+    {
+        // Equal placeholders ("...") can represent different pending selections.
+        var version = ++StatusVersion;
+        var normalized = text ?? "";
+        if (!string.Equals(_statusText, normalized, StringComparison.Ordinal))
+        {
             _statusText = normalized;
             OnPropertyChanged(nameof(StatusText));
         }
+        return version;
     }
 
     public FileEntry? SelectionAnchorEntry { get; set; }
@@ -253,6 +259,11 @@ public sealed class FileListState : INotifyPropertyChanged
         HasPublicationInteraction = false;
         PendingAnchorScrollState = null;
         SelectionAnchorEntry = null;
+        SubTabTimer = null;
+        StatusVersion++;
+        if (!string.Equals(LoadedStateId, stateId, StringComparison.Ordinal)
+            || !string.Equals(LoadedPath, path, StringComparison.OrdinalIgnoreCase))
+            StatusMessagePrefix = null;
         _loadGeneration++;
         _loadStateId = stateId;
         _loadPath = path;
@@ -303,7 +314,7 @@ public sealed class FileListState : INotifyPropertyChanged
     }
 
     public void ReplaceItems(string path, IReadOnlyList<FileEntry> items, DateTimeOffset? loadedAt = null, string? loadedStateId = null,
-        bool reuseGroupCache = false)
+        bool reuseGroupCache = false, FileListGroupCache? preparedGroups = null)
     {
         var previous = _previousGroupCache;
         var switchingTab = !string.IsNullOrEmpty(loadedStateId)
@@ -319,7 +330,13 @@ public sealed class FileListState : INotifyPropertyChanged
         // Detach it first so the inactive tab's preparation remains reusable.
         _groupCache = new FileListGroupCache();
         Items.ReplaceAll(items);
-        if (switchingTab && reuseGroupCache && previous is { } saved
+        if (preparedGroups is not null)
+        {
+            // EnsureSimilarNames/EnsureRepresentatives validate the entries and
+            // current sort settings before using this worker-produced cache.
+            _groupCache = preparedGroups;
+        }
+        else if (switchingTab && reuseGroupCache && previous is { } saved
             && string.Equals(saved.StateId, loadedStateId, StringComparison.Ordinal)
             && string.Equals(saved.Path, path, StringComparison.OrdinalIgnoreCase))
         {
@@ -393,6 +410,12 @@ public sealed class FileListState : INotifyPropertyChanged
             if (groupMode == GroupMode.None) _groupCache.Clear();
             PerfLog.WriteTiming($"pane-sort-stage stage=group-preparation mode={groupMode} count={Items.Count} cacheHit={_groupCache.LastRepresentativeCacheHit} elapsedMs={timer.Elapsed.TotalMilliseconds:F2}");
             timer.Restart();
+            // With a representative per group, equal titles are contiguous. Let WPF
+            // continue at the current group instead of searching from the first one.
+            listView.IsDataInGroupOrder = repIndex is not null
+                && listView.GroupDescriptions.Count == 1
+                && listView.GroupDescriptions[0] is FileEntryGroupDescription group
+                && group.Mode == groupMode && ReferenceEquals(group.GroupIndex, groupIndex);
             listView.CustomSort = new FileEntryComparer(sortColumn, sortAscending, sortFoldersFirst, currentOrder, groupMode, groupIndex, repIndex);
             PerfLog.WriteTiming($"pane-sort-stage stage=view-sort-assignment mode={groupMode} count={Items.Count} elapsedMs={timer.Elapsed.TotalMilliseconds:F2} refreshMayBeDeferred=true");
         }
@@ -412,6 +435,7 @@ public sealed class FileListState : INotifyPropertyChanged
         _displaySortAscending = true;
         if (ItemsView is ListCollectionView listView)
         {
+            listView.IsDataInGroupOrder = false;
             listView.CustomSort = null;
         }
         else

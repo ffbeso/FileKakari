@@ -227,13 +227,11 @@ public partial class MainWindow
 
             if (!StillEditing()) return false;
             var targetPath = Path.Combine(tab.Navigation.CurrentPath, newName);
-            var originalPath = entry.FullPath;
             try
             {
-                await _fileOperationService.RenameAsync(entry.FullPath, targetPath, entry.IsDirectory);
+                await _fileOperations.RenameAsync(entry.FullPath, targetPath, entry.IsDirectory);
                 renamed = true;
 
-                _undoService.RecordRename(originalPath, targetPath, entry.IsDirectory);
                 entry.IsRenaming = false;
                 ClearActiveRenameEntry(entry);
                 await entry.UpdateAfterRenameAsync(targetPath);
@@ -383,74 +381,60 @@ public partial class MainWindow
             return;
         }
 
-        var deleteTargetPaths = selectedEntries.Select(entry => entry.FullPath).ToList();
+        var deleteTargets = selectedEntries.Select(entry =>
+            new FileTransferItem(entry.FullPath, entry.Name, entry.IsDirectory)).ToArray();
+        var deleteTargetPaths = deleteTargets.Select(item => item.SourcePath).ToList();
         var deleteFlowId = BeginDeleteFlowDiagnostics(context.Pane, deleteTargetPaths);
         var deletionSucceeded = false;
         _isFileOperationInProgress = true;
         try
         {
             var deletedCount = selectedEntries.Count;
-            var paneItems = GetPaneItems(context.Pane);
             await ReleasePreviewForDeleteTargetsAsync(deleteTargetPaths);
-            _undoService.Clear();
-            if (selectedEntries.Count > 1)
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (!await _fileOperations.DeleteAsync(hwnd, deleteTargets)) return;
+
+            var deletedPaths = deleteTargetPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var displayedPanes = WorkspaceSplitGrid.Visibility == Visibility.Visible
+                ? GetDisplayedWorkspacePanes().ToHashSet()
+                : new HashSet<FolderPane>();
+            TabOperationsService.ApplyDeletionToTabCaches(
+                _workspaceSessions.SelectMany(session => session.PaneGroups).Append(context.Pane).Distinct(),
+                displayedPanes, context.CurrentPath, deletedPaths);
+
+            var updateSource = IsOperationViewCurrent(context);
+            if (updateSource && context.IsWorkspace)
             {
-                var hwnd = new WindowInteropHelper(this).Handle;
-                var (errorCode, userAborted) = await _fileOperationService.DeleteMultipleAsync(hwnd, deleteTargetPaths);
-                if (userAborted)
-                {
-                    return;
-                }
-
-                if (errorCode != 0)
-                {
-                    throw new IOException($"Shell delete failed. Error code: {errorCode}");
-                }
-
                 foreach (var entry in selectedEntries)
-                {
-                    if (context.IsWorkspace)
-                    {
-                        context.Pane.FileList.RemoveItem(entry);
-                    }
-                    else
-                    {
-                        paneItems.Remove(entry);
-                    }
-                }
-            }
-            else
-            {
-                var entry = selectedEntries[0];
-                await _fileOperationService.DeleteAsync(entry.FullPath, entry.IsDirectory);
-                if (context.IsWorkspace)
-                {
                     context.Pane.FileList.RemoveItem(entry);
-                }
-                else
-                {
-                    paneItems.Remove(entry);
-                }
+            }
+            else if (GetNormalFolderPane()?.ActiveTab is { } normalTab
+                && WorkspacePathService.IsSamePath(normalTab.Navigation.CurrentPath, context.CurrentPath))
+            {
+                // The normal view shares one collection, even if the tab changed during deletion.
+                foreach (var item in _items.Where(item => deletedPaths.Contains(item.FullPath)).ToList())
+                    _items.Remove(item);
             }
 
             WriteDeleteFlowSnapshot(deleteFlowId, "file-operation-complete-local-remove-complete", context.Pane);
-            deletionSucceeded = true;
-
-            if (context.IsWorkspace)
+            if (updateSource && context.IsWorkspace)
             {
                 context.Pane.SelectedPaths = [];
-                if (context.Pane.ActiveTabState is { } state)
-                {
-                    state.SelectedPaths = [];
-                }
-
+                context.Tab.State.SelectedPaths = [];
                 GetFolderPaneListView(context.Pane)?.SelectedItems.Clear();
                 context.Pane.FileList.StatusMessagePrefix = _text.Format("DeletedMultiple", deletedCount);
-                await SynchronizeDeletedItemsToPeerWorkspacePanesAsync(
-                    context.Pane,
-                    context.CurrentPath,
-                    deleteTargetPaths,
-                    deleteFlowId);
+            }
+
+            if (updateSource)
+                displayedPanes.Remove(context.Pane);
+            await SynchronizeDeletedItemsToPeerWorkspacePanesAsync(
+                context.Pane, context.CurrentPath, deletedPaths, deleteFlowId, displayedPanes);
+            if (!updateSource || !IsOperationViewCurrent(context))
+                return;
+
+            deletionSucceeded = true;
+            if (context.IsWorkspace)
+            {
                 await RestoreWorkspacePaneScrollOffsetAsync(
                     context.Pane,
                     context.Pane.ActiveTabState?.VerticalOffset ?? 0);
@@ -485,14 +469,12 @@ public partial class MainWindow
     private async Task SynchronizeDeletedItemsToPeerWorkspacePanesAsync(
         FolderPane sourcePane,
         string folderPath,
-        IReadOnlyList<string> deletedPaths,
-        long deleteFlowId)
+        IReadOnlySet<string> deletedPathSet,
+        long deleteFlowId,
+        IEnumerable<FolderPane> peers)
     {
-        var deletedPathSet = deletedPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var peerStates = GetDisplayedWorkspacePanes()
-            .Where(pane => !ReferenceEquals(pane, sourcePane)
-                && string.Equals(pane.CurrentPath, folderPath, StringComparison.OrdinalIgnoreCase))
-            .Distinct()
+        var peerStates = peers
+            .Where(pane => WorkspacePathService.IsSamePath(pane.CurrentPath, folderPath))
             .Select(pane =>
             {
                 var removedItems = pane.FileList.Items
@@ -847,35 +829,22 @@ public partial class MainWindow
                 ? _text.Get("NewFolderName")
                 : _text.Get("NewTextDocumentName");
             var extension = isDirectory ? "" : ".txt";
-            var targetPath = await Task.Run(() =>
-                _fileOperationService.GetAvailableNewItemPath(context.CurrentPath, baseName, extension, isDirectory));
-
-            if (isDirectory)
-            {
-                await _fileOperationService.CreateDirectoryAsync(targetPath);
-            }
-            else
-            {
-                await _fileOperationService.CreateTextFileAsync(targetPath);
-            }
-
-            _undoService.Clear();
-            var created = await Task.Run(() =>
-                new UndoFileOperationItem("", targetPath, isDirectory).CaptureForDeletion());
-            _undoService.RecordFileOperation(UndoOperationKind.Create, [created]);
+            var targetPath = await _fileOperations.CreateAsync(context.CurrentPath, baseName, extension, isDirectory);
 
             if (context.IsWorkspace)
             {
-                context.Pane.FileList.StatusMessagePrefix = _text.Format("CreatedItem", Path.GetFileName(targetPath));
                 await ReloadFolderPanesShowingPathAsync(context.CurrentPath, context.Pane);
-                SetNormalStatusText(_text.Format("CreatedItem", Path.GetFileName(targetPath)));
+                if (!IsOperationViewCurrent(context)) return;
+                context.Pane.FileList.StatusMessagePrefix = _text.Format("CreatedItem", Path.GetFileName(targetPath));
                 SelectItemInPaneByPath(context.Pane, targetPath);
                 BeginRenameSelected(context.Pane);
                 _performanceLogger.Write($"folder-pane-create paneId={context.Pane.Id} path=\"{targetPath}\" directory={isDirectory}");
             }
             else
             {
+                if (!IsOperationViewCurrent(context)) return;
                 await LoadFolderAsync(context.CurrentPath, targetTab: context.Tab);
+                if (!IsOperationViewCurrent(context)) return;
                 SelectItemByPath(targetPath);
                 BeginRenameSelected();
                 SetNormalStatusText(_text.Format("CreatedItem", Path.GetFileName(targetPath)));
@@ -909,7 +878,7 @@ public partial class MainWindow
         }
 
         if (_isFileOperationInProgress) return;
-        var lastAction = _undoService.LastAction;
+        var lastAction = _fileOperations.Undo.LastAction;
         if (lastAction is null)
         {
             SetFileOperationStatus(context, _text.Get("UndoNothing"));
@@ -954,7 +923,7 @@ public partial class MainWindow
             var canceled = false;
             try
             {
-                pathsToSelect = await _undoService.UndoLastAsync(path =>
+                pathsToSelect = await _fileOperations.Undo.UndoLastAsync(path =>
                     MessageBox.Show(this, _text.Format("UndoConfirmDeletion", path), _text.Get("DeleteConfirmTitle"),
                         MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes,
                     new WindowInteropHelper(this).Handle);
@@ -996,9 +965,11 @@ public partial class MainWindow
                 }
             }
 
+            if (!IsOperationViewCurrent(context)) return;
             if (context.IsWorkspace)
             {
                 context.Pane.FileList.StatusMessagePrefix = _text.Get("UndoComplete");
+                UpdateWorkspacePaneStatusAsync(context.Pane, GetSelectedWorkspacePaneEntries(context.Pane));
                 _performanceLogger.Write($"folder-pane-undo paneId={context.Pane.Id} path=\"{context.CurrentPath}\" selected={pathsToSelect.Count}");
             }
             else
@@ -1199,12 +1170,6 @@ public partial class MainWindow
         IReadOnlyList<FileEntry> SelectedEntries);
 
     private sealed record PendingFileOperation(IReadOnlyList<FileTransferItem> Items, PendingFileOperationKind Kind);
-
-    private enum PendingFileOperationKind
-    {
-        Copy,
-        Move
-    }
 
     private string GetOperationName(PendingFileOperationKind operationKind)
     {

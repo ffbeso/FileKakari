@@ -10,6 +10,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout
@@ -21,7 +22,23 @@ jobs:
           dotnet-version: 10.0.x
 
       - name: Restore
-        run: dotnet restore FileKakari/FileKakari.csproj
+        run: dotnet restore FileKakari.RegressionTests/FileKakari.RegressionTests.csproj
 
       - name: Build
-        run: dotnet build FileKakari/FileKakari.csproj --configuration Release --no-restore
+        run: dotnet build FileKakari.RegressionTests/FileKakari.RegressionTests.csproj --configuration Release --no-restore
+
+      - name: Run regression tests
+        shell: pwsh
+        run: ./run_regression_test.ps1 -Configuration Release -NoBuild -TimeoutSeconds 180
+
+      - name: Save failed regression results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-failure
+          path: |
+            temp/regression/*/results.json
+            temp/regression/*/stderr.log
+            temp/regression/*/runner-error.log
+          if-no-files-found: ignore
+          retention-days: 7

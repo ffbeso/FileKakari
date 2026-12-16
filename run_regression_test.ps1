@@ -49,11 +49,21 @@ try {
     if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
         throw "Regression tests timed out after $TimeoutSeconds seconds."
     }
-    if ($process.ExitCode -ne 0) { throw "Regression tests failed (exit $($process.ExitCode)). See results.json and stderr.log." }
-    $result = Get-Content -LiteralPath (Join-Path $runDirectory 'results.json') -Raw | ConvertFrom-Json
-    if ($result.SchemaVersion -ne 1 -or $result.RunId -ne $runId -or $result.Passed -ne $true -or
-        $result.Tests.Count -eq 0 -or @($result.Tests | Where-Object { $_.Passed -ne $true }).Count -gt 0) {
-        throw 'Missing, incomplete, or unsuccessful regression result.'
+    $resultPath = Join-Path $runDirectory 'results.json'
+    if (-not (Test-Path -LiteralPath $resultPath -PathType Leaf)) {
+        throw "No results.json (exit $($process.ExitCode)). See stderr.log."
+    }
+    $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
+    if ($result.SchemaVersion -ne 1 -or $result.RunId -ne $runId -or
+        $result.Tests -isnot [array] -or $result.Tests.Count -eq 0) {
+        throw 'Missing, incomplete, or mismatched regression result.'
+    }
+    $failed = @($result.Tests | Where-Object { $_.Passed -isnot [bool] -or -not $_.Passed })
+    foreach ($test in $failed) {
+        Write-Host "FAILED $($test.Name) - $($test.Error)" -ForegroundColor Red
+    }
+    if ($process.ExitCode -ne 0 -or $failed.Count -gt 0 -or $result.Passed -isnot [bool] -or -not $result.Passed) {
+        throw "$($failed.Count) of $($result.Tests.Count) regression checks failed (exit $($process.ExitCode)). See results.json and stderr.log."
     }
     Write-Host "PASS: $($result.Tests.Count) service regression checks."
     $exitCode = 0

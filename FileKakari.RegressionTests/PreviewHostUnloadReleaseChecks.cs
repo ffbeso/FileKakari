@@ -18,6 +18,7 @@ internal static class PreviewHostUnloadReleaseChecks
         await checkAsync("unload-release-retries-after-prelock-send-timeout-without-losing-request", () => VerifyUnloadRetriesAfterPreLockTimeoutAsync(fixturesDirectory));
         await checkAsync("unload-release-falls-back-to-host-disposal-when-ack-missing", () => VerifyUnloadAckMissingFallbackAndFailureNotificationAsync(fixturesDirectory));
         await checkAsync("unload-stale-request-does-not-clear-subsequent-load", () => VerifyStaleUnloadDoesNotAffectSubsequentLoadAsync(fixturesDirectory));
+        await checkAsync("process-manager-strict-exit-confirmation-and-concurrent-dispose", VerifyProcessManagerStrictExitConfirmationAsync);
     }
 
     private static async Task VerifyUnloadWaitsForAckBeforeDeleteAsync(string fixturesDirectory)
@@ -508,5 +509,155 @@ internal static class PreviewHostUnloadReleaseChecks
                 => Task.FromResult(PreviewHostSendStatus.Sent); // Never emits PreviewUnloaded
             public Task DisposeAsync() => _releaseTask;
         }
+    }
+
+    private static async Task VerifyProcessManagerStrictExitConfirmationAsync()
+    {
+        // Case 1: Real unstarted Process throws InvalidOperationException on HasExited/Kill/WaitForExit.
+        // CleanupResourcesInBackground completing must NOT be treated as confirmed process exit.
+        var unstartedMgr = new PreviewHostProcessManager(null, $"FileKakari.TestExitCheck.{Guid.NewGuid():N}", "token-exit", (_, _, _) => null);
+        using var unstartedProcess = new Process();
+        typeof(PreviewHostProcessManager)
+            .GetField("_process", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(unstartedMgr, unstartedProcess);
+
+        var unstartedExited = await unstartedMgr.DisposeAndWaitExitAsync(TimeSpan.FromSeconds(2));
+        Require(!unstartedExited, "PreviewHostProcessManager treated HasExited/exit-check exception as confirmed exit (returned true).");
+
+        // Case 2: Kill() throws exception (e.g., Access Denied) while process is still alive -> MUST return false.
+        var killFailProcess = new FakeManagedHostProcess(pid: 41001)
+        {
+            HasExitedFunc = () => false,
+            WaitForExitFunc = _ => false,
+            KillAction = () => throw new System.ComponentModel.Win32Exception(5, "Access is denied")
+        };
+        var killFailMgr = new PreviewHostProcessManager(null, $"FileKakari.TestKillFail.{Guid.NewGuid():N}", "token-kill-fail", (_, _, _) => null, killFailProcess);
+        var killFailResult = await killFailMgr.DisposeAndWaitExitAsync(TimeSpan.FromSeconds(2));
+        Require(!killFailResult, "Kill() failure was erroneously treated as confirmed exit.");
+        Require(killFailProcess.KillCallCount == 1 && !killFailProcess.Disposed,
+            $"Expected 1 Kill() attempt and unconfirmed process retained (kills={killFailProcess.KillCallCount}, disposed={killFailProcess.Disposed}).");
+
+        // Case 3: WaitForExit fails (returns false) even after Kill() -> MUST return false, then recover when process exits later.
+        var eventuallyExits = false;
+        var waitFailProcess = new FakeManagedHostProcess(pid: 41002)
+        {
+            HasExitedFunc = () => Volatile.Read(ref eventuallyExits),
+            WaitForExitFunc = _ => Volatile.Read(ref eventuallyExits),
+            KillAction = () => { }
+        };
+        var waitFailMgr = new PreviewHostProcessManager(null, $"FileKakari.TestWaitFail.{Guid.NewGuid():N}", "token-wait-fail", (_, _, _) => null, waitFailProcess);
+        var waitFailResult1 = await waitFailMgr.DisposeAndWaitExitAsync(TimeSpan.FromSeconds(2));
+        Require(!waitFailResult1 && !waitFailProcess.Disposed,
+            $"WaitForExit failure was erroneously treated as confirmed exit (result={waitFailResult1}, disposed={waitFailProcess.Disposed}).");
+
+        // Second check while still alive must still return false.
+        var waitFailResult2 = await waitFailMgr.DisposeAndWaitExitAsync(TimeSpan.FromSeconds(2));
+        Require(!waitFailResult2, "Repeated check on still-running process erroneously returned true.");
+
+        // Once the process actually exits, next check confirms exit and disposes the handle.
+        Volatile.Write(ref eventuallyExits, true);
+        var waitRecoveredResult = await waitFailMgr.DisposeAndWaitExitAsync(TimeSpan.FromSeconds(2));
+        Require(waitRecoveredResult && waitFailProcess.Disposed,
+            $"Process exit recovery failed (result={waitRecoveredResult}, disposed={waitFailProcess.Disposed}).");
+
+        // Case 4: HasExited throws exception after WaitForExit -> MUST return false.
+        var hasExitedThrowsCalls = 0;
+        var exitCheckErrorProcess = new FakeManagedHostProcess(pid: 41003)
+        {
+            HasExitedFunc = () =>
+            {
+                if (Interlocked.Increment(ref hasExitedThrowsCalls) >= 2)
+                {
+                    throw new InvalidOperationException("simulated-exit-check-failure");
+                }
+                return false;
+            },
+            WaitForExitFunc = _ => true,
+            KillAction = () => { }
+        };
+        var exitCheckErrMgr = new PreviewHostProcessManager(null, $"FileKakari.TestExitErr.{Guid.NewGuid():N}", "token-exit-err", (_, _, _) => null, exitCheckErrorProcess);
+        var exitCheckErrResult = await exitCheckErrMgr.DisposeAndWaitExitAsync(TimeSpan.FromSeconds(2));
+        Require(!exitCheckErrResult, "HasExited exception after WaitForExit was erroneously treated as confirmed exit.");
+
+        // Case 5: Concurrent Dispose / DisposeAsync / DisposeAndWaitExitAsync must share the exact same exit-confirmation Task.
+        using var waitEntered = new ManualResetEventSlim(false);
+        using var allowExit = new ManualResetEventSlim(false);
+        var concurrentExited = false;
+        var concurrentProcess = new FakeManagedHostProcess(pid: 41004)
+        {
+            HasExitedFunc = () => Volatile.Read(ref concurrentExited),
+            WaitForExitFunc = _ =>
+            {
+                waitEntered.Set();
+                allowExit.Wait(TimeSpan.FromSeconds(3));
+                Volatile.Write(ref concurrentExited, true);
+                return true;
+            },
+            KillAction = () => { }
+        };
+        var concurrentMgr = new PreviewHostProcessManager(null, $"FileKakari.TestConcurrentDispose.{Guid.NewGuid():N}", "token-concurrent", (_, _, _) => null, concurrentProcess);
+
+        // Hammer concurrent Dispose() and DisposeAsync() from multiple threads simultaneously.
+        using var startBarrier = new Barrier(6);
+        var tasks = new Task[6];
+        var returnedDisposeTasks = new Task[5];
+        tasks[0] = Task.Run(() =>
+        {
+            startBarrier.SignalAndWait();
+            concurrentMgr.Dispose();
+        });
+        for (var i = 0; i < 5; i++)
+        {
+            var idx = i;
+            tasks[i + 1] = Task.Run(() =>
+            {
+                startBarrier.SignalAndWait();
+                returnedDisposeTasks[idx] = concurrentMgr.DisposeAsync();
+            });
+        }
+        await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(2));
+        Require(waitEntered.Wait(TimeSpan.FromSeconds(2)), "Cleanup task never entered WaitForExit.");
+
+        // Every concurrent caller must have received the EXACT same shared Task instance, and it must still be running!
+        for (var i = 1; i < returnedDisposeTasks.Length; i++)
+        {
+            Require(ReferenceEquals(returnedDisposeTasks[0], returnedDisposeTasks[i]),
+                $"Concurrent DisposeAsync returned distinct task instances (index {i}).");
+        }
+        Require(!returnedDisposeTasks[0].IsCompleted,
+            "Concurrent DisposeAsync returned an already-completed task before process exit finished.");
+
+        // Calling DisposeAndWaitExitAsync concurrently must wait until exit actually finishes, not return early.
+        var waitExitTask = concurrentMgr.DisposeAndWaitExitAsync(TimeSpan.FromSeconds(2));
+        await Task.Delay(40);
+        Require(!waitExitTask.IsCompleted, "DisposeAndWaitExitAsync returned before the shared exit-confirmation task finished.");
+
+        allowExit.Set();
+        var concurrentConfirmed = await waitExitTask.WaitAsync(TimeSpan.FromSeconds(2));
+        await returnedDisposeTasks[0].WaitAsync(TimeSpan.FromSeconds(2));
+        Require(concurrentConfirmed && concurrentProcess.Disposed && concurrentProcess.KillCallCount == 0,
+            $"Concurrent dispose did not confirm graceful exit cleanly (confirmed={concurrentConfirmed}, disposed={concurrentProcess.Disposed}, kills={concurrentProcess.KillCallCount}).");
+    }
+
+    private sealed class FakeManagedHostProcess : IManagedHostProcess
+    {
+        private int _killCallCount;
+        public FakeManagedHostProcess(int pid) => Id = pid;
+
+        public int Id { get; }
+        public bool Disposed { get; private set; }
+        public int KillCallCount => Volatile.Read(ref _killCallCount);
+        public Func<bool> HasExitedFunc { get; set; } = () => true;
+        public Func<int, bool> WaitForExitFunc { get; set; } = _ => true;
+        public Action KillAction { get; set; } = () => { };
+
+        public bool HasExited => HasExitedFunc();
+        public bool WaitForExit(int milliseconds) => WaitForExitFunc(milliseconds);
+        public void Kill()
+        {
+            Interlocked.Increment(ref _killCallCount);
+            KillAction();
+        }
+        public void Dispose() => Disposed = true;
     }
 }

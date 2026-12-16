@@ -23,8 +23,32 @@ public enum PreviewHostSendStatus
     TransportError
 }
 
+internal interface IManagedHostProcess : IDisposable
+{
+    int Id { get; }
+    bool HasExited { get; }
+    bool WaitForExit(int milliseconds);
+    void Kill();
+}
+
 public sealed class PreviewHostProcessManager : IDisposable
 {
+    private sealed class SystemManagedHostProcess : IManagedHostProcess
+    {
+        private readonly Process _process;
+
+        public SystemManagedHostProcess(Process process)
+        {
+            _process = process;
+        }
+
+        public int Id => _process.Id;
+        public bool HasExited => _process.HasExited;
+        public bool WaitForExit(int milliseconds) => _process.WaitForExit(milliseconds);
+        public void Kill() => _process.Kill();
+        public void Dispose() => _process.Dispose();
+    }
+
     public static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromSeconds(3);
     public static readonly TimeSpan DefaultReadyTimeout = TimeSpan.FromSeconds(5);
     public static readonly TimeSpan DefaultAuxiliarySendTimeout = TimeSpan.FromSeconds(2);
@@ -32,20 +56,23 @@ public sealed class PreviewHostProcessManager : IDisposable
     private readonly string? _customExePath;
     private readonly Func<string, int, string, Process?>? _processStarter;
     private Process? _process;
+    private IManagedHostProcess? _managedProcess;
+    private IManagedHostProcess? _unconfirmedProcess;
     private NamedPipeClientStream? _pipeClient;
     private StreamReader? _reader;
     private StreamWriter? _writer;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private readonly CancellationTokenSource _cts = new();
     private readonly PreviewHostJobObject _jobObject = new();
+    private readonly object _disposeLock = new();
     private int _disposeState;
     private int _disconnectNotified;
-    private Task? _cleanupTask;
+    private Task<bool>? _cleanupTask;
     private readonly string _sessionToken;
     private readonly string _pipeName;
 
     public PreviewHostProcessManager()
-        : this(customExePath: null, customPipeName: null, customSessionToken: null, processStarter: null)
+        : this(customExePath: null, customPipeName: null, customSessionToken: null, processStarter: null, managedProcessOverride: null)
     {
     }
 
@@ -53,7 +80,8 @@ public sealed class PreviewHostProcessManager : IDisposable
         string? customExePath,
         string? customPipeName,
         string? customSessionToken,
-        Func<string, int, string, Process?>? processStarter)
+        Func<string, int, string, Process?>? processStarter,
+        IManagedHostProcess? managedProcessOverride = null)
     {
         _customExePath = customExePath;
         _pipeName = string.IsNullOrEmpty(customPipeName)
@@ -63,6 +91,11 @@ public sealed class PreviewHostProcessManager : IDisposable
             ? Guid.NewGuid().ToString("N")
             : customSessionToken;
         _processStarter = processStarter;
+        _managedProcess = managedProcessOverride;
+        if (managedProcessOverride is not null)
+        {
+            HostProcessId = managedProcessOverride.Id;
+        }
     }
 
     public bool IsDisposed => Volatile.Read(ref _disposeState) != 0;
@@ -70,7 +103,26 @@ public sealed class PreviewHostProcessManager : IDisposable
         Volatile.Read(ref _disposeState) == 0
         && Volatile.Read(ref _disconnectNotified) == 0
         && _pipeClient is { IsConnected: true }
-        && (_process is null || !_process.HasExited);
+        && IsProcessAliveForConnection();
+
+    private bool IsProcessAliveForConnection()
+    {
+        var managed = _managedProcess;
+        if (managed is not null)
+        {
+            try { return !managed.HasExited; }
+            catch { return false; }
+        }
+
+        var process = _process;
+        if (process is not null)
+        {
+            try { return !process.HasExited; }
+            catch { return false; }
+        }
+
+        return true;
+    }
     public int HostProcessId { get; private set; }
     public long ChildHwnd { get; private set; }
 
@@ -579,16 +631,32 @@ public sealed class PreviewHostProcessManager : IDisposable
 
     public Task DisposeAsync()
     {
-        Dispose();
-        return _cleanupTask ?? Task.CompletedTask;
+        lock (_disposeLock)
+        {
+            return StartOrGetCleanupTaskLocked();
+        }
     }
 
     public async Task<bool> DisposeAndWaitExitAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
     {
+        Task<bool> exitTask;
+        lock (_disposeLock)
+        {
+            exitTask = StartOrGetCleanupTaskLocked();
+            if (exitTask.IsCompleted
+                && (!exitTask.IsCompletedSuccessfully || !exitTask.Result)
+                && _unconfirmedProcess is not null)
+            {
+                var retryProcess = _unconfirmedProcess;
+                var hostPid = HostProcessId;
+                exitTask = Task.Run(() => TerminateAndConfirmProcessExit(retryProcess, hostPid));
+                _cleanupTask = exitTask;
+            }
+        }
+
         try
         {
-            await DisposeAsync().WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
-            return true;
+            return await exitTask.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
@@ -603,34 +671,46 @@ public sealed class PreviewHostProcessManager : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposeState, 1) != 0)
+        lock (_disposeLock)
         {
-            return;
+            _ = StartOrGetCleanupTaskLocked();
         }
+    }
+
+    private Task<bool> StartOrGetCleanupTaskLocked()
+    {
+        if (_cleanupTask is not null)
+        {
+            return _cleanupTask;
+        }
+
+        Interlocked.Exchange(ref _disposeState, 1);
 
         // Never block the UI thread on IPC shutdown or process termination.
         var writer = _writer;
         var reader = _reader;
         var pipeClient = _pipeClient;
-        var process = _process;
+        var managedProcess = _managedProcess ?? (_process is not null ? new SystemManagedHostProcess(_process) : null);
         var hostPid = HostProcessId;
 
         _writer = null;
         _reader = null;
         _pipeClient = null;
         _process = null;
+        _managedProcess = null;
 
-        _cleanupTask = Task.Run(() => CleanupResourcesInBackground(writer, reader, pipeClient, process, hostPid));
+        _cleanupTask = Task.Run(() => CleanupResourcesInBackground(writer, reader, pipeClient, managedProcess, hostPid));
+        return _cleanupTask;
     }
 
-    private void CleanupResourcesInBackground(
+    private bool CleanupResourcesInBackground(
         StreamWriter? writer,
         StreamReader? reader,
         NamedPipeClientStream? pipeClient,
-        Process? process,
+        IManagedHostProcess? process,
         int hostPid)
     {
-        if (writer is not null && pipeClient is { IsConnected: true } && (process is null || !process.HasExited))
+        if (writer is not null && pipeClient is { IsConnected: true } && TryIsProcessAliveForShutdown(process))
         {
             var lockAcquired = false;
             try
@@ -677,27 +757,88 @@ public sealed class PreviewHostProcessManager : IDisposable
         catch (ObjectDisposedException) { }
         catch (InvalidOperationException) { }
 
-        if (process is not null)
-        {
-            try
-            {
-                if (!process.HasExited && !process.WaitForExit(300))
-                {
-                    PreviewDiagnostics.Info("PreviewHost", $"Killing unresponsive PreviewHost process. HostPID={hostPid}");
-                    process.Kill();
-                    process.WaitForExit(300);
-                }
-            }
-            catch { }
-            finally
-            {
-                try { process.Dispose(); } catch { }
-            }
-        }
+        var exitConfirmed = process is null || TerminateAndConfirmProcessExit(process, hostPid);
 
         try { _jobObject.Dispose(); } catch { }
         try { _sendLock.Dispose(); } catch { }
         try { _cts.Dispose(); } catch { }
+
+        return exitConfirmed;
+    }
+
+    private static bool TryIsProcessAliveForShutdown(IManagedHostProcess? process)
+    {
+        if (process is null)
+        {
+            return true;
+        }
+
+        try
+        {
+            return !process.HasExited;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool TerminateAndConfirmProcessExit(IManagedHostProcess process, int hostPid)
+    {
+        var exitConfirmed = false;
+        try
+        {
+            if (process.HasExited)
+            {
+                exitConfirmed = true;
+                return true;
+            }
+
+            if (process.WaitForExit(300) && process.HasExited)
+            {
+                exitConfirmed = true;
+                return true;
+            }
+
+            PreviewDiagnostics.Info("PreviewHost", $"Killing unresponsive PreviewHost process. HostPID={hostPid}");
+            process.Kill();
+
+            if (process.WaitForExit(300) && process.HasExited)
+            {
+                exitConfirmed = true;
+                return true;
+            }
+
+            PreviewDiagnostics.Error("PreviewHost", $"PreviewHost process did not confirm exit after Kill(). HostPID={hostPid}");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            PreviewDiagnostics.Error("PreviewHost", $"PreviewHost termination/exit confirmation failed: {ex.Message} HostPID={hostPid}");
+            return false;
+        }
+        finally
+        {
+            if (exitConfirmed)
+            {
+                lock (_disposeLock)
+                {
+                    if (ReferenceEquals(_unconfirmedProcess, process))
+                    {
+                        _unconfirmedProcess = null;
+                    }
+                }
+
+                try { process.Dispose(); } catch { }
+            }
+            else
+            {
+                lock (_disposeLock)
+                {
+                    _unconfirmedProcess = process;
+                }
+            }
+        }
     }
 
     private static bool IsExpectedShutdownException(Exception exception)

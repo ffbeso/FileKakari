@@ -1,0 +1,512 @@
+using System;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using FileKakari.Preview;
+
+internal static class PreviewHostUnloadReleaseChecks
+{
+    public static async Task RunAllAsync(Func<string, Func<Task>, Task> checkAsync, string fixturesDirectory)
+    {
+        await checkAsync("unload-release-waits-for-preview-unloaded-ack-before-delete", () => VerifyUnloadWaitsForAckBeforeDeleteAsync(fixturesDirectory));
+        await checkAsync("unload-release-retries-after-prelock-send-timeout-without-losing-request", () => VerifyUnloadRetriesAfterPreLockTimeoutAsync(fixturesDirectory));
+        await checkAsync("unload-release-falls-back-to-host-disposal-when-ack-missing", () => VerifyUnloadAckMissingFallbackAndFailureNotificationAsync(fixturesDirectory));
+        await checkAsync("unload-stale-request-does-not-clear-subsequent-load", () => VerifyStaleUnloadDoesNotAffectSubsequentLoadAsync(fixturesDirectory));
+    }
+
+    private static async Task VerifyUnloadWaitsForAckBeforeDeleteAsync(string fixturesDirectory)
+    {
+        var targetFile = Path.Combine(fixturesDirectory, $"unload-delay-{Guid.NewGuid():N}.xlsx");
+        await File.WriteAllTextAsync(targetFile, "preview-lock-test");
+
+        using var server = new RealPipeFileLockHostServer(targetFile, unloadDelayMs: 120, sendUnloadAck: true);
+        server.Start();
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            server.Factory,
+            attachTimeout: TimeSpan.FromSeconds(1),
+            defaultLoadTimeout: TimeSpan.FromSeconds(3),
+            officeLoadTimeout: TimeSpan.FromSeconds(3),
+            maxAutoRetries: 1);
+
+        try
+        {
+            var load = await coordinator.ExecuteLoadAsync(CreateRequest("req-lock-delay", 1, targetFile), CancellationToken.None);
+            Require(load.Status == PreviewHostLoadStatus.Loaded, $"Initial load failed: {load.Status}");
+            Require(!CanOpenExclusive(targetFile), "Test setup expected file to be locked while previewed.");
+
+            var outcome = await coordinator.EnsureUnloadedForReleaseAsync("primary", "unload-delay-1", sendTimeout: TimeSpan.FromSeconds(2), ackTimeout: TimeSpan.FromSeconds(2));
+            Require(outcome.Status == PreviewHostUnloadStatus.UnloadedAckReceived && outcome.IsReleased,
+                $"Expected UnloadedAckReceived, got {outcome.Status} ({outcome.Reason}).");
+            Require(CanOpenExclusive(targetFile), "File was still locked immediately after unload returned (did not wait for PreviewUnloaded).");
+            File.Delete(targetFile);
+            Require(!File.Exists(targetFile), "Test file could not be deleted after unload.");
+            Require(server.HostStartCount == 1 && coordinator.CurrentHost is { IsConnected: true },
+                $"Healthy host was unnecessarily restarted (starts={server.HostStartCount}).");
+        }
+        finally
+        {
+            await coordinator.DisposeAsync();
+            await server.DisposeAsync();
+        }
+    }
+
+    private static async Task VerifyUnloadRetriesAfterPreLockTimeoutAsync(string fixturesDirectory)
+    {
+        var targetFile = Path.Combine(fixturesDirectory, $"unload-stall-{Guid.NewGuid():N}.xlsx");
+        await File.WriteAllTextAsync(targetFile, "preview-lock-stall");
+
+        using var server = new RealPipeFileLockHostServer(targetFile, unloadDelayMs: 20, sendUnloadAck: true);
+        server.Start();
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            server.Factory,
+            attachTimeout: TimeSpan.FromSeconds(1),
+            defaultLoadTimeout: TimeSpan.FromSeconds(3),
+            officeLoadTimeout: TimeSpan.FromSeconds(3),
+            maxAutoRetries: 1);
+
+        try
+        {
+            var load = await coordinator.ExecuteLoadAsync(CreateRequest("req-lock-stall", 1, targetFile), CancellationToken.None);
+            Require(load.Status == PreviewHostLoadStatus.Loaded && server.ActiveManager is not null, "Initial load failed.");
+            Require(!CanOpenExclusive(targetFile), "Test setup expected file to be locked.");
+
+            var sendLock = GetSendLock(server.ActiveManager!);
+            await sendLock.WaitAsync();
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(90);
+                sendLock.Release();
+            });
+
+            // 1st attempt times out before lock (60ms), then lock releases at 90ms; retry must succeed without losing request or restarting healthy host.
+            var outcome = await coordinator.EnsureUnloadedForReleaseAsync("primary", "unload-stall-1", sendTimeout: TimeSpan.FromMilliseconds(60), ackTimeout: TimeSpan.FromSeconds(2));
+            Require(outcome.Status == PreviewHostUnloadStatus.UnloadedAckReceived && outcome.IsReleased && outcome.Attempts == 2,
+                $"Unload request did not recover via retry: status={outcome.Status} attempts={outcome.Attempts} reason={outcome.Reason}");
+            Require(CanOpenExclusive(targetFile), "File remained locked after transient pre-lock send timeout.");
+            File.Delete(targetFile);
+            Require(!File.Exists(targetFile), "Test file could not be deleted.");
+            Require(server.HostStartCount == 1 && coordinator.CurrentHost is { IsConnected: true },
+                $"Healthy host should not be restarted after transient lock stall (starts={server.HostStartCount}).");
+        }
+        finally
+        {
+            await coordinator.DisposeAsync();
+            await server.DisposeAsync();
+        }
+    }
+
+    private static async Task VerifyUnloadAckMissingFallbackAndFailureNotificationAsync(string fixturesDirectory)
+    {
+        var targetFile = Path.Combine(fixturesDirectory, $"unload-missing-ack-{Guid.NewGuid():N}.xlsx");
+        await File.WriteAllTextAsync(targetFile, "preview-lock-missing-ack");
+
+        // Server receives UnloadPreview but never sends PreviewUnloaded and never closes file until host is disposed.
+        using var server = new RealPipeFileLockHostServer(targetFile, unloadDelayMs: 0, sendUnloadAck: false);
+        server.Start();
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            server.Factory,
+            attachTimeout: TimeSpan.FromSeconds(1),
+            defaultLoadTimeout: TimeSpan.FromSeconds(3),
+            officeLoadTimeout: TimeSpan.FromSeconds(3),
+            maxAutoRetries: 1);
+
+        try
+        {
+            var load = await coordinator.ExecuteLoadAsync(CreateRequest("req-missing-ack", 1, targetFile), CancellationToken.None);
+            Require(load.Status == PreviewHostLoadStatus.Loaded, "Initial load failed.");
+            Require(!CanOpenExclusive(targetFile), "Test setup expected file to be locked.");
+
+            var outcome = await coordinator.EnsureUnloadedForReleaseAsync(
+                "primary",
+                "unload-missing-1",
+                sendTimeout: TimeSpan.FromSeconds(1),
+                ackTimeout: TimeSpan.FromMilliseconds(120),
+                hostExitTimeout: TimeSpan.FromSeconds(2));
+            Require(outcome.Status == PreviewHostUnloadStatus.ReleasedByHostTermination && outcome.IsReleased,
+                $"Expected ReleasedByHostTermination on missing ack, got {outcome.Status} ({outcome.Reason}).");
+            Require(coordinator.CurrentHost is null, "Unresponsive host was not disposed on missing PreviewUnloaded ack.");
+            Require(CanOpenExclusive(targetFile), "File remained locked even after missing-ack fallback.");
+            File.Delete(targetFile);
+            Require(!File.Exists(targetFile), "Test file could not be deleted after host disposal.");
+
+            // Case B: If host termination itself cannot be confirmed, EnsureUnloadedForReleaseAsync MUST report Failed (!IsReleased) so delete fails safely.
+            var stuckFactory = new StuckDisposeHostFactory();
+            var stuckCoord = new PreviewHostSessionCoordinator(stuckFactory);
+            var stuckLoad = await stuckCoord.ExecuteLoadAsync(CreateRequest("req-stuck-host", 1, @"C:\dummy\stuck.xlsx"), CancellationToken.None);
+            Require(stuckLoad.Status == PreviewHostLoadStatus.Loaded, "Stuck-host setup load failed.");
+
+            var failedOutcome = await stuckCoord.EnsureUnloadedForReleaseAsync(
+                "primary",
+                "unload-stuck-host",
+                sendTimeout: TimeSpan.FromMilliseconds(80),
+                ackTimeout: TimeSpan.FromMilliseconds(80),
+                hostExitTimeout: TimeSpan.FromMilliseconds(80));
+            Require(failedOutcome.Status == PreviewHostUnloadStatus.Failed && !failedOutcome.IsReleased,
+                $"Unreleasable host must report Failed to block deletion, got {failedOutcome.Status} ({failedOutcome.Reason}).");
+            stuckFactory.ReleaseStuckDispose();
+            await stuckCoord.DisposeAsync();
+        }
+        finally
+        {
+            await coordinator.DisposeAsync();
+            await server.DisposeAsync();
+        }
+    }
+
+    private static async Task VerifyStaleUnloadDoesNotAffectSubsequentLoadAsync(string fixturesDirectory)
+    {
+        var fileA = Path.Combine(fixturesDirectory, $"unload-race-A-{Guid.NewGuid():N}.xlsx");
+        var fileB = Path.Combine(fixturesDirectory, $"unload-race-B-{Guid.NewGuid():N}.xlsx");
+        await File.WriteAllTextAsync(fileA, "A");
+        await File.WriteAllTextAsync(fileB, "B");
+
+        using var server = new RealPipeFileLockHostServer(fileA, unloadDelayMs: 10, sendUnloadAck: true);
+        server.Start();
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            server.Factory,
+            attachTimeout: TimeSpan.FromSeconds(1),
+            defaultLoadTimeout: TimeSpan.FromSeconds(3),
+            officeLoadTimeout: TimeSpan.FromSeconds(3),
+            maxAutoRetries: 1);
+
+        try
+        {
+            var loadA = await coordinator.ExecuteLoadAsync(CreateRequest("req-race-A", 1, fileA), CancellationToken.None);
+            Require(loadA.Status == PreviewHostLoadStatus.Loaded && server.ActiveManager is not null, "Initial load A failed.");
+
+            var sendLock = GetSendLock(server.ActiveManager!);
+            await sendLock.WaitAsync();
+            Task<bool> staleUnloadTask;
+            Task<PreviewHostLoadOutcome> loadBTask;
+            try
+            {
+                // Start non-blocking Unload for A while _sendLock is held, then immediately start Load B.
+                staleUnloadTask = coordinator.UnloadPreviewAsync("primary", "unload-stale-A", TimeSpan.FromSeconds(2));
+                await Task.Delay(30);
+                loadBTask = coordinator.ExecuteLoadAsync(CreateRequest("req-race-B", 2, fileB), CancellationToken.None);
+                await Task.Delay(30);
+            }
+            finally
+            {
+                sendLock.Release();
+            }
+
+            var loadBOutcome = await loadBTask.WaitAsync(TimeSpan.FromSeconds(3));
+            _ = await staleUnloadTask.WaitAsync(TimeSpan.FromSeconds(3));
+            await Task.Delay(40);
+
+            Require(loadBOutcome.Status == PreviewHostLoadStatus.Loaded, $"Load B failed: {loadBOutcome.Status} ({loadBOutcome.Reason}).");
+            Require(!server.ReceivedUnloadRequestIds.Contains("unload-stale-A"),
+                $"Stale UnloadPreview was sent after subsequent Load B started. Unloads={string.Join(",", server.ReceivedUnloadRequestIds)}");
+            Require(server.HostStartCount == 1 && coordinator.CurrentHost is { IsConnected: true },
+                $"Healthy host restarted unexpectedly during stale-unload/new-load race (starts={server.HostStartCount}).");
+        }
+        finally
+        {
+            await coordinator.DisposeAsync();
+            await server.DisposeAsync();
+        }
+    }
+
+    private static bool CanOpenExclusive(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            return true;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
+    private static SemaphoreSlim GetSendLock(PreviewHostProcessManager manager)
+        => (SemaphoreSlim)typeof(PreviewHostProcessManager).GetField("_sendLock", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(manager)!;
+
+    private static PreviewHostLoadRequest CreateRequest(string requestId, int generation, string path)
+    {
+        return new PreviewHostLoadRequest(
+            BaseRequestId: requestId,
+            Generation: generation,
+            PaneId: "primary",
+            FilePath: path,
+            Clsid: "{00020827-0000-0000-C000-000000000046}",
+            GetSizePxAsync: () => Task.FromResult((800, 600)),
+            IsStillValid: () => true);
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+
+    private sealed class RealPipeFileLockHostServer : IDisposable
+    {
+        private readonly string _pipeName = $"FileKakari.TestUnloadLock.{Guid.NewGuid():N}";
+        private readonly string _token = "token-unload-lock";
+        private readonly string _lockFilePath;
+        private readonly int _unloadDelayMs;
+        private readonly bool _sendUnloadAck;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly object _lockGate = new();
+        private FileStream? _lockedHandle;
+        private NamedPipeServerStream? _serverPipe;
+        private Task? _serverTask;
+
+        public RealPipeFileLockHostServer(string lockFilePath, int unloadDelayMs, bool sendUnloadAck)
+        {
+            _lockFilePath = lockFilePath;
+            _unloadDelayMs = unloadDelayMs;
+            _sendUnloadAck = sendUnloadAck;
+            Factory = new ServerHostFactory(this);
+        }
+
+        public IPreviewHostFactory Factory { get; }
+        public int HostStartCount { get; private set; }
+        public PreviewHostProcessManager? ActiveManager { get; private set; }
+        public ConcurrentQueue<string> ReceivedUnloadRequestIds { get; } = new();
+
+        public void Start()
+        {
+            _serverPipe = new NamedPipeServerStream(_pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            _serverTask = Task.Run(RunServerLoopAsync);
+        }
+
+        private async Task RunServerLoopAsync()
+        {
+            try
+            {
+                await _serverPipe!.WaitForConnectionAsync(_cts.Token);
+                using var reader = new StreamReader(_serverPipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 1024, leaveOpen: true);
+                using var writer = new StreamWriter(_serverPipe, new UTF8Encoding(false), bufferSize: 1024, leaveOpen: true);
+
+                var init = await reader.ReadLineAsync(_cts.Token);
+                if (init is null) return;
+
+                await writer.WriteLineAsync(JsonSerializer.Serialize(new ReadyEvent { ProtocolVersion = 1, HostProcessId = 8787 }));
+                await writer.FlushAsync();
+
+                while (!_cts.Token.IsCancellationRequested && _serverPipe.IsConnected)
+                {
+                    var line = await reader.ReadLineAsync(_cts.Token);
+                    if (line is null) break;
+
+                    using var doc = JsonDocument.Parse(line);
+                    var type = doc.RootElement.GetProperty("type").GetString() ?? "";
+                    var reqId = doc.RootElement.TryGetProperty("requestId", out var r) ? r.GetString() ?? "" : "";
+
+                    if (type == "LoadPreview")
+                    {
+                        var path = doc.RootElement.GetProperty("filePath").GetString() ?? "";
+                        AcquireFileLock(path);
+                        await writer.WriteLineAsync(JsonSerializer.Serialize(new PreviewLoadedEvent
+                        {
+                            RequestId = reqId,
+                            PaneId = "primary",
+                            FilePath = path,
+                            ElapsedMs = 3
+                        }));
+                        await writer.FlushAsync();
+                    }
+                    else if (type == "UnloadPreview")
+                    {
+                        ReceivedUnloadRequestIds.Enqueue(reqId);
+                        if (_sendUnloadAck)
+                        {
+                            if (_unloadDelayMs > 0)
+                            {
+                                await Task.Delay(_unloadDelayMs, _cts.Token);
+                            }
+                            ReleaseFileLock();
+                            await writer.WriteLineAsync(JsonSerializer.Serialize(new PreviewUnloadedEvent
+                            {
+                                RequestId = reqId,
+                                PaneId = "primary"
+                            }));
+                            await writer.FlushAsync();
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+            finally
+            {
+                ReleaseFileLock();
+                _serverPipe?.Dispose();
+            }
+        }
+
+        private void AcquireFileLock(string path)
+        {
+            lock (_lockGate)
+            {
+                _lockedHandle?.Dispose();
+                _lockedHandle = File.Exists(path)
+                    ? new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+                    : null;
+            }
+        }
+
+        internal void ReleaseFileLock()
+        {
+            lock (_lockGate)
+            {
+                _lockedHandle?.Dispose();
+                _lockedHandle = null;
+            }
+        }
+
+        private int _disposed;
+
+        public async Task DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            try { _cts.Cancel(); } catch (ObjectDisposedException) { }
+            ReleaseFileLock();
+            if (_serverTask is not null)
+            {
+                try { await _serverTask; } catch { }
+            }
+            _cts.Dispose();
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            try { _cts.Cancel(); } catch (ObjectDisposedException) { }
+            ReleaseFileLock();
+            _cts.Dispose();
+        }
+
+        private sealed class ServerHostFactory : IPreviewHostFactory
+        {
+            private readonly RealPipeFileLockHostServer _owner;
+            public ServerHostFactory(RealPipeFileLockHostServer owner) => _owner = owner;
+
+            public async Task<IPreviewHostInstance?> CreateAndStartAsync(CancellationToken cancellationToken)
+            {
+                var mgr = new PreviewHostProcessManager(null, _owner._pipeName, _owner._token, (_, _, _) => null);
+                if (!await mgr.StartAsync(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2), cancellationToken))
+                {
+                    await mgr.DisposeAsync();
+                    return null;
+                }
+
+                _owner.HostStartCount++;
+                _owner.ActiveManager = mgr;
+                return new ServerHostInstance(_owner, mgr);
+            }
+        }
+
+        private sealed class ServerHostInstance : IPreviewHostInstance
+        {
+            private readonly RealPipeFileLockHostServer _owner;
+            private readonly PreviewHostProcessManager _manager;
+
+            public ServerHostInstance(RealPipeFileLockHostServer owner, PreviewHostProcessManager manager)
+            {
+                _owner = owner;
+                _manager = manager;
+                _manager.OnPreviewLoaded += HandleLoaded;
+                _manager.OnPreviewFailed += HandleFailed;
+                _manager.OnPreviewUnloaded += HandleUnloaded;
+                _manager.OnDisconnected += HandleDisconnected;
+            }
+
+            public int HostProcessId => _manager.HostProcessId;
+            public bool IsConnected => _manager.IsConnected;
+            public event Action<PreviewLoadedEvent>? PreviewLoaded;
+            public event Action<PreviewFailedEvent>? PreviewFailed;
+            public event Action<PreviewUnloadedEvent>? PreviewUnloaded;
+            public event Action<string>? Disconnected;
+
+            private void HandleLoaded(PreviewLoadedEvent evt) => PreviewLoaded?.Invoke(evt);
+            private void HandleFailed(PreviewFailedEvent evt) => PreviewFailed?.Invoke(evt);
+            private void HandleUnloaded(PreviewUnloadedEvent evt) => PreviewUnloaded?.Invoke(evt);
+            private void HandleDisconnected(string reason) => Disconnected?.Invoke(reason);
+
+            public Task<bool> EnsureAttachedAsync(string requestId, TimeSpan timeout, CancellationToken cancellationToken)
+                => Task.FromResult(_manager.IsConnected);
+
+            public Task<bool> SendLoadPreviewAsync(string paneId, string filePath, string clsid, int widthPx, int heightPx, string requestId, CancellationToken cancellationToken = default)
+                => _manager.LoadPreviewAsync(paneId, filePath, clsid, widthPx, heightPx, requestId, cancellationToken);
+
+            public Task<bool> SendUnloadPreviewAsync(string paneId, string requestId)
+                => _manager.UnloadPreviewAsync(paneId, requestId);
+
+            public Task<PreviewHostSendStatus> SendUnloadPreviewDetailedAsync(string paneId, string requestId, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+                => _manager.UnloadPreviewDetailedAsync(paneId, requestId, timeout, cancellationToken);
+
+            public async Task DisposeAsync()
+            {
+                _manager.OnPreviewLoaded -= HandleLoaded;
+                _manager.OnPreviewFailed -= HandleFailed;
+                _manager.OnPreviewUnloaded -= HandleUnloaded;
+                _manager.OnDisconnected -= HandleDisconnected;
+                // Simulate OS releasing file handles when the owned PreviewHost process terminates.
+                await _manager.DisposeAsync();
+                _owner.ReleaseFileLock();
+            }
+
+            public async Task<bool> DisposeAndWaitExitAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+            {
+                await DisposeAsync().ConfigureAwait(false);
+                return true;
+            }
+        }
+    }
+
+    private sealed class StuckDisposeHostFactory : IPreviewHostFactory
+    {
+        private readonly TaskCompletionSource _releaseDispose = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void ReleaseStuckDispose() => _releaseDispose.TrySetResult();
+
+        public Task<IPreviewHostInstance?> CreateAndStartAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IPreviewHostInstance?>(new StuckDisposeHost(_releaseDispose.Task));
+
+        private sealed class StuckDisposeHost : IPreviewHostInstance
+        {
+            private readonly Task _releaseTask;
+            public StuckDisposeHost(Task releaseTask) => _releaseTask = releaseTask;
+
+            public int HostProcessId => 9999;
+            public bool IsConnected => true;
+            public event Action<PreviewLoadedEvent>? PreviewLoaded;
+            public event Action<PreviewFailedEvent>? PreviewFailed { add { } remove { } }
+            public event Action<PreviewUnloadedEvent>? PreviewUnloaded { add { } remove { } }
+            public event Action<string>? Disconnected { add { } remove { } }
+
+            public Task<bool> EnsureAttachedAsync(string requestId, TimeSpan timeout, CancellationToken cancellationToken) => Task.FromResult(true);
+            public Task<bool> SendLoadPreviewAsync(string paneId, string filePath, string clsid, int widthPx, int heightPx, string requestId, CancellationToken cancellationToken = default)
+            {
+                PreviewLoaded?.Invoke(new PreviewLoadedEvent { RequestId = requestId, PaneId = paneId, FilePath = filePath, ElapsedMs = 1 });
+                return Task.FromResult(true);
+            }
+            public Task<bool> SendUnloadPreviewAsync(string paneId, string requestId) => Task.FromResult(true);
+            public Task<PreviewHostSendStatus> SendUnloadPreviewDetailedAsync(string paneId, string requestId, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+                => Task.FromResult(PreviewHostSendStatus.Sent); // Never emits PreviewUnloaded
+            public Task DisposeAsync() => _releaseTask;
+        }
+    }
+}

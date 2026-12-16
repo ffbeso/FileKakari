@@ -583,6 +583,24 @@ public sealed class PreviewHostProcessManager : IDisposable
         return _cleanupTask ?? Task.CompletedTask;
     }
 
+    public async Task<bool> DisposeAndWaitExitAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await DisposeAsync().WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (TimeoutException)
+        {
+            PreviewDiagnostics.Error("PreviewHost", $"DisposeAndWaitExitAsync timed out after {timeout.TotalMilliseconds:F0}ms. HostPID={HostProcessId}");
+            return false;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposeState, 1) != 0)

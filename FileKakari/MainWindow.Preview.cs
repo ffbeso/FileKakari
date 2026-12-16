@@ -1614,6 +1614,7 @@ public partial class MainWindow
             _control = control;
             _manager.OnPreviewLoaded += HandlePreviewLoaded;
             _manager.OnPreviewFailed += HandlePreviewFailed;
+            _manager.OnPreviewUnloaded += HandlePreviewUnloaded;
             _manager.OnDisconnected += HandleDisconnected;
         }
 
@@ -1623,10 +1624,12 @@ public partial class MainWindow
 
         public event Action<PreviewLoadedEvent>? PreviewLoaded;
         public event Action<PreviewFailedEvent>? PreviewFailed;
+        public event Action<PreviewUnloadedEvent>? PreviewUnloaded;
         public event Action<string>? Disconnected;
 
         private void HandlePreviewLoaded(PreviewLoadedEvent evt) => PreviewLoaded?.Invoke(evt);
         private void HandlePreviewFailed(PreviewFailedEvent evt) => PreviewFailed?.Invoke(evt);
+        private void HandlePreviewUnloaded(PreviewUnloadedEvent evt) => PreviewUnloaded?.Invoke(evt);
         private void HandleDisconnected(string reason) => Disconnected?.Invoke(reason);
 
         public async Task<bool> EnsureAttachedAsync(string requestId, TimeSpan timeout, CancellationToken cancellationToken)
@@ -1703,6 +1706,19 @@ public partial class MainWindow
 
         public async Task DisposeAsync()
         {
+            await DetachAndDisposeUiControlAsync().ConfigureAwait(false);
+            // Dispose runs process shutdown/termination in the background without blocking the UI thread.
+            _manager.Dispose();
+        }
+
+        public async Task<bool> DisposeAndWaitExitAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+        {
+            await DetachAndDisposeUiControlAsync().ConfigureAwait(false);
+            return await _manager.DisposeAndWaitExitAsync(timeout, cancellationToken).ConfigureAwait(false);
+        }
+
+        private async Task DetachAndDisposeUiControlAsync()
+        {
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
             {
                 return;
@@ -1710,6 +1726,7 @@ public partial class MainWindow
 
             _manager.OnPreviewLoaded -= HandlePreviewLoaded;
             _manager.OnPreviewFailed -= HandlePreviewFailed;
+            _manager.OnPreviewUnloaded -= HandlePreviewUnloaded;
             _manager.OnDisconnected -= HandleDisconnected;
 
             try
@@ -1726,9 +1743,6 @@ public partial class MainWindow
             catch (TaskCanceledException)
             {
             }
-
-            // Dispose runs process shutdown/termination in the background without blocking the UI thread.
-            _manager.Dispose();
         }
 
         private void DisposeUiControlOnUiThread()
@@ -2217,15 +2231,18 @@ public partial class MainWindow
         }
     }
 
-    private void ClearShellPreviewHost(bool failOnDisposeFailure = false)
+    private void ClearShellPreviewHost(bool failOnDisposeFailure = false, bool skipOutOfProcUnload = false)
     {
-        if (_previewHostCoordinator is not null)
+        if (!skipOutOfProcUnload)
         {
-            _ = _previewHostCoordinator.UnloadPreviewAsync(_activePreviewHostPaneId);
-        }
-        else if (_previewHostProcessManager is not null)
-        {
-            _ = _previewHostProcessManager.UnloadPreviewAsync(_activePreviewHostPaneId);
+            if (_previewHostCoordinator is not null)
+            {
+                _ = _previewHostCoordinator.UnloadPreviewAsync(_activePreviewHostPaneId);
+            }
+            else if (_previewHostProcessManager is not null)
+            {
+                _ = _previewHostProcessManager.UnloadPreviewAsync(_activePreviewHostPaneId);
+            }
         }
 
         if (PreviewShellHostContainer.Child is IDisposable disposableHost && !ReferenceEquals(disposableHost, _previewHostControl))
@@ -2371,16 +2388,16 @@ public partial class MainWindow
     }
 
 
-    private void ClearAllPreviewContent(bool keepWebView = false, bool failOnShellHostDisposeFailure = false)
+    private void ClearAllPreviewContent(bool keepWebView = false, bool failOnShellHostDisposeFailure = false, bool skipOutOfProcUnload = false)
     {
         PreviewDiagnostics.Info("Preview", $"ClearAllPreviewContent requestId=\"{_activePreviewRequestId}\" generation={_previewGeneration} keepWebView={keepWebView}");
         ClearBuiltInPreviewContent(keepWebView);
-        ClearShellPreviewHost(failOnShellHostDisposeFailure);
+        ClearShellPreviewHost(failOnShellHostDisposeFailure, skipOutOfProcUnload);
     }
 
-    private void ClearPreviewContent(bool keepWebView = false, bool failOnShellHostDisposeFailure = false)
+    private void ClearPreviewContent(bool keepWebView = false, bool failOnShellHostDisposeFailure = false, bool skipOutOfProcUnload = false)
     {
-        ClearAllPreviewContent(keepWebView, failOnShellHostDisposeFailure);
+        ClearAllPreviewContent(keepWebView, failOnShellHostDisposeFailure, skipOutOfProcUnload);
     }
 
 
@@ -2408,12 +2425,48 @@ public partial class MainWindow
         var path = _currentPreviewPath ?? "";
         PreviewDiagnostics.Info("Preview", $"CancelAndClearPreviewAsync start requestId=\"{_activePreviewRequestId}\" reason=\"{reason}\" path=\"{path}\" generation={_previewGeneration}");
         CancelPreviewLoad();
-        ClearPreviewContent(keepWebView: true, failOnShellHostDisposeFailure);
+        ClearPreviewContent(keepWebView: true, failOnShellHostDisposeFailure, skipOutOfProcUnload: failOnShellHostDisposeFailure);
+        if (failOnShellHostDisposeFailure)
+        {
+            await EnsurePreviewHostUnloadedForReleaseAsync(reason).ConfigureAwait(true);
+        }
         await ClearWebViewAsync(reason);
         _currentPreviewPath = null;
         _previewOwnerSessionId = null;
         MarkActivePreviewDisplayDisposed(reason);
         PreviewDiagnostics.Info("Preview", $"CancelAndClearPreviewAsync end requestId=\"{_activePreviewRequestId}\" reason=\"{reason}\" path=\"{path}\" generation={_previewGeneration}");
+    }
+
+    private async Task EnsurePreviewHostUnloadedForReleaseAsync(string reason)
+    {
+        if (_previewHostCoordinator is not null)
+        {
+            var outcome = await _previewHostCoordinator.EnsureUnloadedForReleaseAsync(
+                _activePreviewHostPaneId,
+                requestId: $"release-{_previewGeneration}-{Guid.NewGuid():N}").ConfigureAwait(true);
+            PreviewDiagnostics.Info(
+                "PreviewHost",
+                $"EnsurePreviewHostUnloadedForReleaseAsync reason=\"{reason}\" status={outcome.Status} req=\"{outcome.EffectiveRequestId}\" attempts={outcome.Attempts} hostPid={outcome.HostProcessId} detail=\"{outcome.Reason}\"");
+            if (!outcome.IsReleased)
+            {
+                throw new InvalidOperationException(
+                    $"PreviewHost failed to confirm preview unload before file operation (status={outcome.Status}, reason={outcome.Reason}).");
+            }
+            return;
+        }
+
+        if (_previewHostProcessManager is { IsConnected: true } manager)
+        {
+            var status = await manager.UnloadPreviewDetailedAsync(_activePreviewHostPaneId).ConfigureAwait(true);
+            if (status != PreviewHostSendStatus.Sent)
+            {
+                var exited = await manager.DisposeAndWaitExitAsync(PreviewHostSessionCoordinator.DefaultHostExitTimeout).ConfigureAwait(true);
+                if (!exited)
+                {
+                    throw new InvalidOperationException($"PreviewHost unload and termination could not be confirmed (status={status}).");
+                }
+            }
+        }
     }
 
     private static string FormatPreviewSize(long bytes)

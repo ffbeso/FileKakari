@@ -2135,6 +2135,7 @@ try
 
     await PreviewHostRecoveryChecks.RunAllAsync(CheckAsync);
     await PreviewHostAuxiliaryIpcChecks.RunAllAsync(CheckAsync);
+    await PreviewHostUnloadReleaseChecks.RunAllAsync(CheckAsync, fixtures);
     await Stage5PerformanceChecks.RunAllAsync(CheckAsync, fixtures);
 }
 catch (Exception ex)

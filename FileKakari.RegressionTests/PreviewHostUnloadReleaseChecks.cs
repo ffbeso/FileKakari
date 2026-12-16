@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
@@ -25,6 +26,7 @@ internal static class PreviewHostUnloadReleaseChecks
         await checkAsync("unload-session-exception-reports-failure-and-triggers-host-termination-fallback", () => VerifyShellSessionUnloadExceptionTriggersFallbackAsync(fixturesDirectory));
         await checkAsync("unload-concurrent-release-while-host-terminating-never-false-succeeds", () => VerifyConcurrentReleaseWhileHostTerminatingAsync(fixturesDirectory));
         await checkAsync("unload-normal-comm-failure-tracks-unconfirmed-host-for-subsequent-release", () => VerifyNormalUnloadFailureTracksUnconfirmedHostAsync(fixturesDirectory));
+        await checkAsync("preview-async-clear-preserves-newer-preview-state-after-host-a-exit", () => VerifyAsyncClearPreservesNewerPreviewStateAsync(fixturesDirectory));
         await checkAsync("process-manager-strict-exit-confirmation-and-concurrent-dispose", VerifyProcessManagerStrictExitConfirmationAsync);
     }
 
@@ -1031,6 +1033,169 @@ internal static class PreviewHostUnloadReleaseChecks
             Volatile.Write(ref canExit, true);
             await coordinator.DisposeAsync();
         }
+    }
+
+    private static async Task VerifyAsyncClearPreservesNewerPreviewStateAsync(string fixturesDirectory)
+    {
+        var fileA = Path.Combine(fixturesDirectory, $"async-clear-a-{Guid.NewGuid():N}.xlsx");
+        var fileB = Path.Combine(fixturesDirectory, $"async-clear-b-{Guid.NewGuid():N}.pdf");
+        await File.WriteAllTextAsync(fileA, "file-a");
+        await File.WriteAllTextAsync(fileB, "file-b");
+
+        // Scenario 1: Host A is awaiting termination in EnsureUnloadedForReleaseAsync while Preview B starts
+        // and loads on Host B. When Host A finishes exiting, B's WebView, path, owner, and display state MUST remain intact.
+        var hostADisposeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowHostAExit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = new SequentialHostFactory(
+            () => new ControlledExitHostFactory(
+                pid: 43001,
+                unloadStatus: PreviewHostSendStatus.Sent,
+                onDisposeStarted: () => hostADisposeEntered.TrySetResult(),
+                disposeGateTask: allowHostAExit.Task).CreateAndStartAsync(CancellationToken.None),
+            () => new ControlledExitHostFactory(
+                pid: 43002,
+                unloadStatus: PreviewHostSendStatus.Sent).CreateAndStartAsync(CancellationToken.None));
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            factory,
+            attachTimeout: TimeSpan.FromSeconds(1),
+            defaultLoadTimeout: TimeSpan.FromSeconds(3),
+            officeLoadTimeout: TimeSpan.FromSeconds(3),
+            maxAutoRetries: 0);
+
+        try
+        {
+            var previewGeneration = 1;
+            string? currentPath = fileA;
+            string? ownerSessionId = "session-A";
+            string? webViewUri = "file:///A";
+            string displayState = "Displayed:A";
+            var webViewClearCount = 0;
+
+            var loadA = await coordinator.ExecuteLoadAsync(CreateRequest("req-clear-a", 1, fileA), CancellationToken.None);
+            Require(loadA.Status == PreviewHostLoadStatus.Loaded && loadA.HostProcessId == 43001,
+                $"Initial Load A failed: status={loadA.Status}, pid={loadA.HostProcessId}");
+
+            // Simulate CancelPreviewLoad() + CancelAndClearPreviewAsync("delete-target", failOnShellHostDisposeFailure: true)
+            var clearGeneration = Interlocked.Increment(ref previewGeneration);
+            var clearTask = PreviewAsyncClearRunner.ExecuteAsync(
+                clearGeneration,
+                () => Volatile.Read(ref previewGeneration),
+                async () =>
+                {
+                    var outcome = await coordinator.EnsureUnloadedForReleaseAsync(
+                        "primary",
+                        "unload-clear-a",
+                        sendTimeout: TimeSpan.FromMilliseconds(200),
+                        ackTimeout: TimeSpan.FromMilliseconds(50),
+                        hostExitTimeout: TimeSpan.FromSeconds(3));
+                    Require(outcome.IsReleased, $"Host A release unexpectedly failed: {outcome.Status} ({outcome.Reason})");
+                },
+                () =>
+                {
+                    Interlocked.Increment(ref webViewClearCount);
+                    webViewUri = null;
+                    return Task.CompletedTask;
+                },
+                () =>
+                {
+                    currentPath = null;
+                    ownerSessionId = null;
+                    displayState = "Disposed";
+                });
+
+            // Wait until Host A is detached and awaiting termination.
+            await hostADisposeEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+            // While Host A is STILL terminating, start Preview B (new generation, new WebView/path/owner/display state, Host B loaded).
+            var genB = Interlocked.Increment(ref previewGeneration);
+            currentPath = fileB;
+            ownerSessionId = "session-B";
+            webViewUri = "file:///B.pdf";
+            displayState = "Displayed:B";
+
+            var loadB = await coordinator.ExecuteLoadAsync(CreateRequest("req-clear-b", genB, fileB), CancellationToken.None);
+            Require(loadB.Status == PreviewHostLoadStatus.Loaded && loadB.HostProcessId == 43002,
+                $"Load B while Host A terminating failed: status={loadB.Status}, pid={loadB.HostProcessId}");
+
+            // Allow Host A to finish exiting so the stale CancelAndClearPreviewAsync resumes.
+            allowHostAExit.TrySetResult();
+            var completedClear = await clearTask.WaitAsync(TimeSpan.FromSeconds(2));
+
+            Require(!completedClear, "Stale CancelAndClearPreviewAsync should report skipped (false) when generation advanced.");
+            Require(Volatile.Read(ref webViewClearCount) == 0 && webViewUri == "file:///B.pdf",
+                $"Stale async clear wiped newer Preview B WebView (clearCount={webViewClearCount}, uri={webViewUri ?? "null"}).");
+            Require(currentPath == fileB, $"Stale async clear wiped newer Preview B path (currentPath={currentPath ?? "null"}).");
+            Require(ownerSessionId == "session-B", $"Stale async clear wiped newer Preview B owner (owner={ownerSessionId ?? "null"}).");
+            Require(displayState == "Displayed:B", $"Stale async clear corrupted newer Preview B display state (state={displayState}).");
+            Require(coordinator.CurrentHost is { HostProcessId: 43002, IsConnected: true },
+                $"Host B did not remain active after Host A finished exiting (currentPid={coordinator.CurrentHost?.HostProcessId ?? 0}).");
+
+            // Scenario 2: Preview B starts during ClearWebViewAsync (no host release wait) -> post-WebView state reset must be skipped.
+            var gen2 = Interlocked.Increment(ref previewGeneration);
+            var webViewEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseWebView = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var clearTask2 = PreviewAsyncClearRunner.ExecuteAsync(
+                gen2,
+                () => Volatile.Read(ref previewGeneration),
+                ensureHostUnloadedAsync: null,
+                async () =>
+                {
+                    webViewEntered.TrySetResult();
+                    await releaseWebView.Task;
+                },
+                () =>
+                {
+                    currentPath = null;
+                    ownerSessionId = null;
+                    displayState = "Disposed";
+                });
+            await webViewEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Interlocked.Increment(ref previewGeneration);
+            currentPath = fileB;
+            ownerSessionId = "session-B2";
+            displayState = "Displayed:B2";
+            releaseWebView.TrySetResult();
+            var completedClear2 = await clearTask2.WaitAsync(TimeSpan.FromSeconds(2));
+            Require(!completedClear2 && currentPath == fileB && ownerSessionId == "session-B2" && displayState == "Displayed:B2",
+                $"Stale post-WebView cleanup overwrote newer preview state (completed={completedClear2}, path={currentPath}, owner={ownerSessionId}, state={displayState}).");
+
+            // Scenario 3: Uninterrupted clear still clears WebView, path, owner, and display state normally.
+            var gen3 = Interlocked.Increment(ref previewGeneration);
+            var uninterruptedWebViewCleared = false;
+            var completedClear3 = await PreviewAsyncClearRunner.ExecuteAsync(
+                gen3,
+                () => Volatile.Read(ref previewGeneration),
+                ensureHostUnloadedAsync: null,
+                () =>
+                {
+                    uninterruptedWebViewCleared = true;
+                    return Task.CompletedTask;
+                },
+                () =>
+                {
+                    currentPath = null;
+                    ownerSessionId = null;
+                    displayState = "Disposed";
+                });
+            Require(completedClear3 && uninterruptedWebViewCleared && currentPath is null && ownerSessionId is null && displayState == "Disposed",
+                $"Uninterrupted clear did not clear preview state cleanly (completed={completedClear3}, wv={uninterruptedWebViewCleared}, path={currentPath}, owner={ownerSessionId}, state={displayState}).");
+        }
+        finally
+        {
+            allowHostAExit.TrySetResult();
+            await coordinator.DisposeAsync();
+        }
+    }
+
+    private sealed class SequentialHostFactory : IPreviewHostFactory
+    {
+        private readonly Queue<Func<Task<IPreviewHostInstance?>>> _creators;
+        public SequentialHostFactory(params Func<Task<IPreviewHostInstance?>>[] creators)
+            => _creators = new Queue<Func<Task<IPreviewHostInstance?>>>(creators);
+
+        public Task<IPreviewHostInstance?> CreateAndStartAsync(CancellationToken cancellationToken)
+            => _creators.Count > 0 ? _creators.Dequeue().Invoke() : Task.FromResult<IPreviewHostInstance?>(null);
     }
 
     private sealed class ControlledExitHostFactory : IPreviewHostFactory

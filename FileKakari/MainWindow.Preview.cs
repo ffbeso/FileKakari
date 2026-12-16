@@ -2425,15 +2425,24 @@ public partial class MainWindow
         var path = _currentPreviewPath ?? "";
         PreviewDiagnostics.Info("Preview", $"CancelAndClearPreviewAsync start requestId=\"{_activePreviewRequestId}\" reason=\"{reason}\" path=\"{path}\" generation={_previewGeneration}");
         CancelPreviewLoad();
+        var clearGeneration = Volatile.Read(ref _previewGeneration);
         ClearPreviewContent(keepWebView: true, failOnShellHostDisposeFailure, skipOutOfProcUnload: failOnShellHostDisposeFailure);
-        if (failOnShellHostDisposeFailure)
+        var cleared = await PreviewAsyncClearRunner.ExecuteAsync(
+            clearGeneration,
+            () => Volatile.Read(ref _previewGeneration),
+            failOnShellHostDisposeFailure ? () => EnsurePreviewHostUnloadedForReleaseAsync(reason) : null,
+            () => ClearWebViewAsync(reason),
+            () =>
+            {
+                _currentPreviewPath = null;
+                _previewOwnerSessionId = null;
+                MarkActivePreviewDisplayDisposed(reason);
+            }).ConfigureAwait(true);
+        if (!cleared)
         {
-            await EnsurePreviewHostUnloadedForReleaseAsync(reason).ConfigureAwait(true);
+            PreviewDiagnostics.Info("Preview", $"CancelAndClearPreviewAsync skipped stale cleanup reason=\"{reason}\" clearGeneration={clearGeneration} currentGeneration={Volatile.Read(ref _previewGeneration)}");
+            return;
         }
-        await ClearWebViewAsync(reason);
-        _currentPreviewPath = null;
-        _previewOwnerSessionId = null;
-        MarkActivePreviewDisplayDisposed(reason);
         PreviewDiagnostics.Info("Preview", $"CancelAndClearPreviewAsync end requestId=\"{_activePreviewRequestId}\" reason=\"{reason}\" path=\"{path}\" generation={_previewGeneration}");
     }
 

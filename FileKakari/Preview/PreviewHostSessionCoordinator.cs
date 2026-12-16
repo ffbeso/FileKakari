@@ -493,6 +493,7 @@ public sealed class PreviewHostSessionCoordinator
             hostToDispose = ReferenceEquals(_currentHost, targetHost)
                 ? DetachCurrentHostLocked($"release-fallback:{failureReason}") ?? targetHost
                 : targetHost;
+            TrackUnconfirmedTerminatingHostLocked(hostToDispose);
         }
         finally
         {
@@ -526,7 +527,6 @@ public sealed class PreviewHostSessionCoordinator
                 $"released-by-host-termination:{failureReason}");
         }
 
-        await TrackUnconfirmedTerminatingHostAsync(hostToDispose).ConfigureAwait(false);
         PreviewDiagnostics.Error(
             "PreviewHost",
             $"[Coordinator] Host termination could not be confirmed within {hostExitTimeout.TotalMilliseconds:F0}ms req=\"{requestId}\" hostPid={targetHost.HostProcessId} reason=\"{failureReason}\"");
@@ -538,25 +538,17 @@ public sealed class PreviewHostSessionCoordinator
             $"host-termination-unconfirmed:{failureReason}");
     }
 
-    private async Task TrackUnconfirmedTerminatingHostAsync(IPreviewHostInstance host)
+    private void TrackUnconfirmedTerminatingHostLocked(IPreviewHostInstance host)
     {
-        await _hostGate.WaitAsync().ConfigureAwait(false);
-        try
+        for (var i = 0; i < _unconfirmedTerminatingHosts.Count; i++)
         {
-            for (var i = 0; i < _unconfirmedTerminatingHosts.Count; i++)
+            if (ReferenceEquals(_unconfirmedTerminatingHosts[i], host))
             {
-                if (ReferenceEquals(_unconfirmedTerminatingHosts[i], host))
-                {
-                    return;
-                }
+                return;
             }
+        }
 
-            _unconfirmedTerminatingHosts.Add(host);
-        }
-        finally
-        {
-            _hostGate.Release();
-        }
+        _unconfirmedTerminatingHosts.Add(host);
     }
 
     private async Task RemoveUnconfirmedTerminatingHostAsync(IPreviewHostInstance host)
@@ -995,8 +987,9 @@ public sealed class PreviewHostSessionCoordinator
             var staleHost = DetachCurrentHostLocked("host-unhealthy-before-start");
             if (staleHost is not null)
             {
+                TrackUnconfirmedTerminatingHostLocked(staleHost);
                 // Dispose stale host without blocking start of replacement host.
-                _ = SafeDisposeHostAsync(staleHost, "replace-unhealthy-host");
+                _ = DisposeAndUntrackHostAsync(staleHost, "replace-unhealthy-host");
             }
 
             PreviewDiagnostics.Info(
@@ -1011,7 +1004,8 @@ public sealed class PreviewHostSessionCoordinator
 
             if (_disposed || cancellationToken.IsCancellationRequested || !request.IsStillValid())
             {
-                _ = SafeDisposeHostAsync(newHost, "cancelled-immediately-after-start");
+                TrackUnconfirmedTerminatingHostLocked(newHost);
+                _ = DisposeAndUntrackHostAsync(newHost, "cancelled-immediately-after-start");
                 return null;
             }
 
@@ -1040,6 +1034,10 @@ public sealed class PreviewHostSessionCoordinator
             if (ReferenceEquals(_currentHost, expectedHost))
             {
                 hostToDispose = DetachCurrentHostLocked(reason);
+                if (hostToDispose is not null)
+                {
+                    TrackUnconfirmedTerminatingHostLocked(hostToDispose);
+                }
             }
         }
         finally
@@ -1049,16 +1047,24 @@ public sealed class PreviewHostSessionCoordinator
 
         if (hostToDispose is not null)
         {
-            await SafeDisposeHostAsync(hostToDispose, reason).ConfigureAwait(false);
+            await DisposeAndUntrackHostAsync(hostToDispose, reason).ConfigureAwait(false);
         }
     }
 
-    private static async Task SafeDisposeHostAsync(IPreviewHostInstance host, string reason)
+    private async Task DisposeAndUntrackHostAsync(IPreviewHostInstance host, string reason)
     {
         try
         {
             PreviewDiagnostics.Info("PreviewHost", $"[Coordinator] Disposing host hostPid={host.HostProcessId} reason=\"{reason}\"");
-            await host.DisposeAsync().ConfigureAwait(false);
+            var exited = await host.DisposeAndWaitExitAsync(DefaultHostExitTimeout).ConfigureAwait(false);
+            if (exited)
+            {
+                await RemoveUnconfirmedTerminatingHostAsync(host).ConfigureAwait(false);
+            }
+            else
+            {
+                PreviewDiagnostics.Error("PreviewHost", $"[Coordinator] Host exit not confirmed during dispose hostPid={host.HostProcessId} reason=\"{reason}\"");
+            }
         }
         catch (Exception ex)
         {

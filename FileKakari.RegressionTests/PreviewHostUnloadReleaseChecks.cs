@@ -22,6 +22,8 @@ internal static class PreviewHostUnloadReleaseChecks
         await checkAsync("unload-retry-race-before-pending-registration-never-sends-after-load-b", () => VerifyUnloadRetryRaceBeforeRegistrationAsync(fixturesDirectory));
         await checkAsync("unload-release-failure-state-persists-until-host-exits", () => VerifyReleaseFailureStatePersistsUntilHostExitsAsync(fixturesDirectory));
         await checkAsync("unload-session-exception-reports-failure-and-triggers-host-termination-fallback", () => VerifyShellSessionUnloadExceptionTriggersFallbackAsync(fixturesDirectory));
+        await checkAsync("unload-concurrent-release-while-host-terminating-never-false-succeeds", () => VerifyConcurrentReleaseWhileHostTerminatingAsync(fixturesDirectory));
+        await checkAsync("unload-normal-comm-failure-tracks-unconfirmed-host-for-subsequent-release", () => VerifyNormalUnloadFailureTracksUnconfirmedHostAsync(fixturesDirectory));
         await checkAsync("process-manager-strict-exit-confirmation-and-concurrent-dispose", VerifyProcessManagerStrictExitConfirmationAsync);
     }
 
@@ -791,6 +793,241 @@ internal static class PreviewHostUnloadReleaseChecks
         public void SetFocus() { }
         public void QueryFocus(out IntPtr phwnd) => phwnd = IntPtr.Zero;
         public void TranslateAccelerator(ref FileKakari.PreviewHost.NativeMethods.MSG pmsg) { }
+    }
+
+    private static async Task VerifyConcurrentReleaseWhileHostTerminatingAsync(string fixturesDirectory)
+    {
+        var targetFile = Path.Combine(fixturesDirectory, $"unload-concurrent-term-{Guid.NewGuid():N}.xlsx");
+        await File.WriteAllTextAsync(targetFile, "concurrent-termination");
+
+        var disposeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowExit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = new ControlledExitHostFactory(
+            pid: 42001,
+            unloadStatus: PreviewHostSendStatus.Sent,
+            onDisposeStarted: () => disposeEntered.TrySetResult(),
+            disposeGateTask: allowExit.Task);
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            factory,
+            attachTimeout: TimeSpan.FromSeconds(1),
+            defaultLoadTimeout: TimeSpan.FromSeconds(3),
+            officeLoadTimeout: TimeSpan.FromSeconds(3),
+            maxAutoRetries: 0);
+
+        try
+        {
+            var load = await coordinator.ExecuteLoadAsync(CreateRequest("req-conc-term", 1, targetFile), CancellationToken.None);
+            Require(load.Status == PreviewHostLoadStatus.Loaded, $"Initial load failed: {load.Status}");
+
+            // Release #1 times out waiting for ack and enters host termination (DisposeAndWaitExitAsync).
+            var release1Task = coordinator.EnsureUnloadedForReleaseAsync(
+                "primary",
+                "unload-conc-1",
+                sendTimeout: TimeSpan.FromMilliseconds(200),
+                ackTimeout: TimeSpan.FromMilliseconds(50),
+                hostExitTimeout: TimeSpan.FromSeconds(3));
+
+            await disposeEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+            // While Release #1 is still awaiting host exit (after detaching _currentHost),
+            // concurrent Release #2 MUST NOT falsely succeed with NoActiveHost.
+            var release2 = await coordinator.EnsureUnloadedForReleaseAsync(
+                "primary",
+                "unload-conc-2",
+                sendTimeout: TimeSpan.FromMilliseconds(200),
+                ackTimeout: TimeSpan.FromMilliseconds(50),
+                hostExitTimeout: TimeSpan.FromMilliseconds(60));
+            Require(!release2.IsReleased && release2.Status == PreviewHostUnloadStatus.Failed,
+                $"Concurrent release while host was terminating falsely succeeded: status={release2.Status}, IsReleased={release2.IsReleased}, reason={release2.Reason}.");
+
+            // Now allow host exit to finish: Release #1 confirms termination and removes host from tracking.
+            allowExit.TrySetResult();
+            var release1 = await release1Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Require(release1.IsReleased && release1.Status == PreviewHostUnloadStatus.ReleasedByHostTermination,
+                $"Release #1 did not confirm termination after host exited: status={release1.Status}, reason={release1.Reason}.");
+
+            // After confirmed exit, subsequent release sees NoActiveHost (host was removed from tracking).
+            var release3 = await coordinator.EnsureUnloadedForReleaseAsync(
+                "primary",
+                "unload-conc-3",
+                sendTimeout: TimeSpan.FromMilliseconds(200),
+                ackTimeout: TimeSpan.FromMilliseconds(50),
+                hostExitTimeout: TimeSpan.FromSeconds(1));
+            Require(release3.IsReleased && release3.Status == PreviewHostUnloadStatus.NoActiveHost,
+                $"Post-exit release expected NoActiveHost, got {release3.Status} ({release3.Reason}).");
+        }
+        finally
+        {
+            allowExit.TrySetResult();
+            await coordinator.DisposeAsync();
+        }
+    }
+
+    private static async Task VerifyNormalUnloadFailureTracksUnconfirmedHostAsync(string fixturesDirectory)
+    {
+        var targetFile = Path.Combine(fixturesDirectory, $"unload-normal-fail-{Guid.NewGuid():N}.xlsx");
+        await File.WriteAllTextAsync(targetFile, "normal-unload-comm-fail");
+
+        var canExit = false;
+        var factory = new ControlledExitHostFactory(
+            pid: 42002,
+            unloadStatus: PreviewHostSendStatus.TimedOutDuringWrite,
+            canConfirmExit: () => Volatile.Read(ref canExit));
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            factory,
+            attachTimeout: TimeSpan.FromSeconds(1),
+            defaultLoadTimeout: TimeSpan.FromSeconds(3),
+            officeLoadTimeout: TimeSpan.FromSeconds(3),
+            maxAutoRetries: 0);
+
+        try
+        {
+            var load = await coordinator.ExecuteLoadAsync(CreateRequest("req-norm-fail", 1, targetFile), CancellationToken.None);
+            Require(load.Status == PreviewHostLoadStatus.Loaded, $"Initial load failed: {load.Status}");
+
+            // Normal UnloadPreviewAsync encounters write timeout -> invalidates host.
+            // Host fails exit confirmation, so it MUST remain tracked.
+            var unloadSent = await coordinator.UnloadPreviewAsync("primary", "unload-norm-1", timeout: TimeSpan.FromMilliseconds(200));
+            Require(!unloadSent, "Expected UnloadPreviewAsync to return false on TimedOutDuringWrite.");
+
+            // Subsequent release request MUST NOT falsely succeed with NoActiveHost while invalidated host has not exited!
+            var releaseWhileAlive = await coordinator.EnsureUnloadedForReleaseAsync(
+                "primary",
+                "unload-norm-rel-1",
+                sendTimeout: TimeSpan.FromMilliseconds(200),
+                ackTimeout: TimeSpan.FromMilliseconds(50),
+                hostExitTimeout: TimeSpan.FromMilliseconds(80));
+            Require(!releaseWhileAlive.IsReleased && releaseWhileAlive.Status == PreviewHostUnloadStatus.Failed,
+                $"Release after normal unload comm-failure falsely succeeded while host exit was unconfirmed: status={releaseWhileAlive.Status}, reason={releaseWhileAlive.Reason}.");
+
+            // Once the invalidated host confirms exit, release recovers cleanly and untracks it.
+            Volatile.Write(ref canExit, true);
+            var releaseAfterExit = await coordinator.EnsureUnloadedForReleaseAsync(
+                "primary",
+                "unload-norm-rel-2",
+                sendTimeout: TimeSpan.FromMilliseconds(200),
+                ackTimeout: TimeSpan.FromMilliseconds(50),
+                hostExitTimeout: TimeSpan.FromSeconds(1));
+            Require(releaseAfterExit.IsReleased && releaseAfterExit.Status == PreviewHostUnloadStatus.ReleasedByHostTermination,
+                $"Release after invalidated host exited expected ReleasedByHostTermination, got {releaseAfterExit.Status} ({releaseAfterExit.Reason}).");
+
+            var releaseFinal = await coordinator.EnsureUnloadedForReleaseAsync(
+                "primary",
+                "unload-norm-rel-3",
+                sendTimeout: TimeSpan.FromMilliseconds(200),
+                ackTimeout: TimeSpan.FromMilliseconds(50),
+                hostExitTimeout: TimeSpan.FromSeconds(1));
+            Require(releaseFinal.IsReleased && releaseFinal.Status == PreviewHostUnloadStatus.NoActiveHost,
+                $"Final release expected NoActiveHost after host untracked, got {releaseFinal.Status} ({releaseFinal.Reason}).");
+        }
+        finally
+        {
+            Volatile.Write(ref canExit, true);
+            await coordinator.DisposeAsync();
+        }
+    }
+
+    private sealed class ControlledExitHostFactory : IPreviewHostFactory
+    {
+        private readonly int _pid;
+        private readonly PreviewHostSendStatus _unloadStatus;
+        private readonly Action? _onDisposeStarted;
+        private readonly Task? _disposeGateTask;
+        private readonly Func<bool>? _canConfirmExit;
+
+        public ControlledExitHostFactory(
+            int pid,
+            PreviewHostSendStatus unloadStatus,
+            Action? onDisposeStarted = null,
+            Task? disposeGateTask = null,
+            Func<bool>? canConfirmExit = null)
+        {
+            _pid = pid;
+            _unloadStatus = unloadStatus;
+            _onDisposeStarted = onDisposeStarted;
+            _disposeGateTask = disposeGateTask;
+            _canConfirmExit = canConfirmExit;
+        }
+
+        public Task<IPreviewHostInstance?> CreateAndStartAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IPreviewHostInstance?>(new ControlledExitHost(_pid, _unloadStatus, _onDisposeStarted, _disposeGateTask, _canConfirmExit));
+
+        private sealed class ControlledExitHost : IPreviewHostInstance
+        {
+            private readonly PreviewHostSendStatus _unloadStatus;
+            private readonly Action? _onDisposeStarted;
+            private readonly Task? _disposeGateTask;
+            private readonly Func<bool>? _canConfirmExit;
+
+            public ControlledExitHost(
+                int pid,
+                PreviewHostSendStatus unloadStatus,
+                Action? onDisposeStarted,
+                Task? disposeGateTask,
+                Func<bool>? canConfirmExit)
+            {
+                HostProcessId = pid;
+                _unloadStatus = unloadStatus;
+                _onDisposeStarted = onDisposeStarted;
+                _disposeGateTask = disposeGateTask;
+                _canConfirmExit = canConfirmExit;
+            }
+
+            public int HostProcessId { get; }
+            public bool IsConnected { get; private set; } = true;
+            public event Action<PreviewLoadedEvent>? PreviewLoaded;
+            public event Action<PreviewFailedEvent>? PreviewFailed { add { } remove { } }
+            public event Action<PreviewUnloadedEvent>? PreviewUnloaded { add { } remove { } }
+            public event Action<string>? Disconnected { add { } remove { } }
+
+            public Task<bool> EnsureAttachedAsync(string requestId, TimeSpan timeout, CancellationToken cancellationToken)
+                => Task.FromResult(IsConnected);
+
+            public Task<bool> SendLoadPreviewAsync(string paneId, string filePath, string clsid, int widthPx, int heightPx, string requestId, CancellationToken cancellationToken = default)
+            {
+                PreviewLoaded?.Invoke(new PreviewLoadedEvent { RequestId = requestId, PaneId = paneId, FilePath = filePath, ElapsedMs = 1 });
+                return Task.FromResult(true);
+            }
+
+            public Task<bool> SendUnloadPreviewAsync(string paneId, string requestId)
+                => Task.FromResult(_unloadStatus == PreviewHostSendStatus.Sent);
+
+            public Task<PreviewHostSendStatus> SendUnloadPreviewDetailedAsync(string paneId, string requestId, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+                => Task.FromResult(_unloadStatus);
+
+            public Task DisposeAsync()
+            {
+                IsConnected = false;
+                _onDisposeStarted?.Invoke();
+                return _disposeGateTask ?? Task.CompletedTask;
+            }
+
+            public async Task<bool> DisposeAndWaitExitAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+            {
+                IsConnected = false;
+                _onDisposeStarted?.Invoke();
+                if (_disposeGateTask is not null)
+                {
+                    try
+                    {
+                        await _disposeGateTask.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+                        return true;
+                    }
+                    catch (TimeoutException)
+                    {
+                        return false;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return false;
+                    }
+                }
+
+                return _canConfirmExit?.Invoke() ?? true;
+            }
+        }
     }
 
     private static async Task VerifyProcessManagerStrictExitConfirmationAsync()

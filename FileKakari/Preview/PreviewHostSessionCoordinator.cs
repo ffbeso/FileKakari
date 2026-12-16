@@ -712,13 +712,13 @@ public sealed class PreviewHostSessionCoordinator
                             {
                                 isAttached = await attachTask.ConfigureAwait(false);
                             }
-                            catch (OperationCanceledException) when (pendingAttach.ErrorTask.IsCompletedSuccessfully)
+                            catch (OperationCanceledException) when (pendingAttach.IsFailed)
                             {
                                 isAttached = false;
                                 attachFailureReason = await pendingAttach.ErrorTask.ConfigureAwait(false);
                             }
 
-                            if (!isAttached && pendingAttach.ErrorTask.IsCompletedSuccessfully)
+                            if (!isAttached && pendingAttach.IsFailed)
                             {
                                 attachFailureReason = await pendingAttach.ErrorTask.ConfigureAwait(false);
                             }
@@ -1525,6 +1525,7 @@ public sealed class PreviewHostSessionCoordinator
         public string RequestId { get; }
         public Task<string> ErrorTask => _errorTcs.Task;
         public CancellationToken AttachCancellationToken => _attachCts.Token;
+        public bool IsFailed => Volatile.Read(ref _state) == 1;
         public bool IsCancelled => Volatile.Read(ref _state) == 2;
         public string? CancelReason { get; private set; }
 

@@ -34,6 +34,7 @@ internal static class PreviewHostRecoveryChecks
         await checkAsync("preview-host-attach-process-error-early-recovery", VerifyAttachProcessErrorEarlyRecoveryAsync);
         await checkAsync("preview-host-attach-unrelated-process-error-no-restart", VerifyAttachUnrelatedProcessErrorDoesNotRestartAsync);
         await checkAsync("preview-host-attach-process-error-respects-retry-limit", VerifyAttachProcessErrorRespectsRetryLimitAsync);
+        await checkAsync("preview-host-attach-process-error-cancel-race-recovers", VerifyAttachProcessErrorCancelRaceRecoversAsync);
         await checkAsync("preview-host-server-attach-error-includes-request-id", VerifyPreviewHostServerAttachErrorCarriesRequestIdAsync);
     }
 
@@ -1356,6 +1357,227 @@ internal static class PreviewHostRecoveryChecks
         Require(recovered.Status == PreviewHostLoadStatus.Loaded && recovered.Attempts == 1 && recovered.RecoveryCount == 0 && factory.CreatedHosts.Count == 3,
             $"Next selection failed to recover after attach retry limit: status={recovered.Status} attempts={recovered.Attempts} hosts={factory.CreatedHosts.Count}");
         await coordinator.DisposeAsync();
+    }
+
+    private static async Task VerifyAttachProcessErrorCancelRaceRecoversAsync()
+    {
+        // Case 1: Deterministic synchronous cancellation callback completes attachTask BEFORE PendingAttach.TryFail reaches _errorTcs.TrySetResult.
+        {
+            var factory = new FakePreviewHostFactory();
+            factory.EnqueueHost(host =>
+            {
+                host.CustomEnsureAttachedAsync = (reqId, timeout, ct) =>
+                {
+                    var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.None);
+                    ct.Register(() =>
+                    {
+                        tcs.TrySetCanceled(ct);
+                        // Hold CancelToken() synchronously so attachTask cancellation strictly precedes _errorTcs.TrySetResult.
+                        Thread.Sleep(40);
+                    });
+                    _ = Task.Run(async () =>
+                    {
+                        await Task.Delay(15);
+                        host.EmitProcessError(reqId, "sync-cancel-race");
+                    });
+                    return tcs.Task;
+                };
+            });
+            factory.EnqueueHost(host => host.AttachResult = true);
+
+            var coordinator = new PreviewHostSessionCoordinator(
+                factory,
+                attachTimeout: TimeSpan.FromSeconds(2),
+                defaultLoadTimeout: TimeSpan.FromSeconds(2),
+                officeLoadTimeout: TimeSpan.FromSeconds(2),
+                maxAutoRetries: 1);
+
+            var outcome = await coordinator.ExecuteLoadAsync(CreateRequest("req-sync-cancel-race", 1, @"C:\test\sync.pdf", () => true), CancellationToken.None);
+            Require(outcome.Status == PreviewHostLoadStatus.Loaded && outcome.Attempts == 2 && outcome.RecoveryCount == 1 && factory.CreatedHosts.Count == 2,
+                $"Synchronous cancel race misclassified ProcessError as Cancelled instead of recovering: status={outcome.Status} attempts={outcome.Attempts} recoveries={outcome.RecoveryCount} reason={outcome.Reason}");
+            await coordinator.DisposeAsync();
+        }
+
+        // Case 2: Task.WaitAsync attach wait with ProcessError -> early recovery (repeated to cover scheduling order).
+        for (var round = 0; round < 5; round++)
+        {
+            var factory = new FakePreviewHostFactory();
+            factory.EnqueueHost(host =>
+            {
+                host.CustomEnsureAttachedAsync = async (reqId, timeout, ct) =>
+                {
+                    var neverAttached = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _ = Task.Run(async () =>
+                    {
+                        await Task.Delay(10);
+                        host.EmitProcessError(reqId, $"wait-async-race-{round}");
+                    });
+                    return await neverAttached.Task.WaitAsync(timeout, ct);
+                };
+            });
+            factory.EnqueueHost(host => host.AttachResult = true);
+
+            var coordinator = new PreviewHostSessionCoordinator(
+                factory,
+                attachTimeout: TimeSpan.FromSeconds(2),
+                defaultLoadTimeout: TimeSpan.FromSeconds(2),
+                officeLoadTimeout: TimeSpan.FromSeconds(2),
+                maxAutoRetries: 1);
+
+            var outcome = await coordinator.ExecuteLoadAsync(CreateRequest($"req-waitasync-race-{round}", round + 1, @"C:\test\waitasync.pdf", () => true), CancellationToken.None);
+            Require(outcome.Status == PreviewHostLoadStatus.Loaded && outcome.Attempts == 2 && outcome.RecoveryCount == 1,
+                $"Task.WaitAsync attach wait failed to recover (round={round}): status={outcome.Status} attempts={outcome.Attempts} recoveries={outcome.RecoveryCount} reason={outcome.Reason}");
+            await coordinator.DisposeAsync();
+        }
+
+        // Case 3: Task.Delay attach wait (both throwing OCE and returning false on cancel) -> early recovery.
+        {
+            var factory = new FakePreviewHostFactory();
+            factory.EnqueueHost(host =>
+            {
+                host.CustomEnsureAttachedAsync = async (reqId, timeout, ct) =>
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        await Task.Delay(10);
+                        host.EmitProcessError(reqId, "delay-cancel-returns-false");
+                    });
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return false;
+                    }
+                    return false;
+                };
+            });
+            factory.EnqueueHost(host => host.AttachResult = true);
+
+            var coordinator = new PreviewHostSessionCoordinator(
+                factory,
+                attachTimeout: TimeSpan.FromSeconds(2),
+                defaultLoadTimeout: TimeSpan.FromSeconds(2),
+                officeLoadTimeout: TimeSpan.FromSeconds(2),
+                maxAutoRetries: 1);
+
+            var outcome = await coordinator.ExecuteLoadAsync(CreateRequest("req-delay-race", 1, @"C:\test\delay.pdf", () => true), CancellationToken.None);
+            Require(outcome.Status == PreviewHostLoadStatus.Loaded && outcome.Attempts == 2 && outcome.RecoveryCount == 1,
+                $"Task.Delay attach wait failed to recover: status={outcome.Status} attempts={outcome.Attempts} recoveries={outcome.RecoveryCount} reason={outcome.Reason}");
+            await coordinator.DisposeAsync();
+        }
+
+        // Case 4a: External caller cancellation during Attach wait -> Cancelled with 0 restarts.
+        {
+            var factory = new FakePreviewHostFactory();
+            var attachEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            factory.EnqueueHost(host =>
+            {
+                host.CustomEnsureAttachedAsync = async (reqId, timeout, ct) =>
+                {
+                    attachEntered.TrySetResult();
+                    await Task.Delay(Timeout.Infinite, ct);
+                    return false;
+                };
+            });
+
+            var coordinator = new PreviewHostSessionCoordinator(
+                factory,
+                attachTimeout: TimeSpan.FromSeconds(2),
+                defaultLoadTimeout: TimeSpan.FromSeconds(2),
+                officeLoadTimeout: TimeSpan.FromSeconds(2),
+                maxAutoRetries: 1);
+
+            using var callerCts = new CancellationTokenSource();
+            var loadTask = coordinator.ExecuteLoadAsync(CreateRequest("req-ext-cancel-attach", 1, @"C:\test\ext.pdf", () => true), callerCts.Token);
+            await attachEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            callerCts.Cancel();
+
+            var outcome = await loadTask.WaitAsync(TimeSpan.FromSeconds(2));
+            Require(outcome.Status == PreviewHostLoadStatus.Cancelled && outcome.RecoveryCount == 0 && factory.CreatedHosts.Count == 1 && !factory.CreatedHosts[0].Disposed,
+                $"External cancellation during Attach unexpectedly triggered recovery/restart: status={outcome.Status} recoveries={outcome.RecoveryCount} hosts={factory.CreatedHosts.Count}");
+            await coordinator.DisposeAsync();
+        }
+
+        // Case 4b: Subsequent Load supersedes Attach wait -> old Load Cancelled with 0 restarts, new Load succeeds on same host.
+        {
+            var factory = new FakePreviewHostFactory();
+            var attachAEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var firstAttach = 1;
+            factory.EnqueueHost(host =>
+            {
+                host.CustomEnsureAttachedAsync = async (reqId, timeout, ct) =>
+                {
+                    if (Interlocked.Exchange(ref firstAttach, 0) == 1)
+                    {
+                        attachAEntered.TrySetResult();
+                        await Task.Delay(Timeout.Infinite, ct);
+                        return false;
+                    }
+                    return true;
+                };
+            });
+
+            var coordinator = new PreviewHostSessionCoordinator(
+                factory,
+                attachTimeout: TimeSpan.FromSeconds(2),
+                defaultLoadTimeout: TimeSpan.FromSeconds(2),
+                officeLoadTimeout: TimeSpan.FromSeconds(2),
+                maxAutoRetries: 1);
+
+            var loadATask = coordinator.ExecuteLoadAsync(CreateRequest("req-attach-superseded-a", 1, @"C:\test\a.pdf", () => true), CancellationToken.None);
+            await attachAEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+            var loadB = await coordinator.ExecuteLoadAsync(CreateRequest("req-attach-superseded-b", 2, @"C:\test\b.pdf", () => true), CancellationToken.None);
+            var loadA = await loadATask.WaitAsync(TimeSpan.FromSeconds(2));
+
+            Require(loadA.Status == PreviewHostLoadStatus.Cancelled && loadA.RecoveryCount == 0,
+                $"Superseded Attach did not cancel cleanly without recovery: status={loadA.Status} recoveries={loadA.RecoveryCount}");
+            Require(loadB.Status == PreviewHostLoadStatus.Loaded && loadB.RecoveryCount == 0 && factory.CreatedHosts.Count == 1,
+                $"Subsequent Load B did not reuse healthy host: status={loadB.Status} recoveries={loadB.RecoveryCount} hosts={factory.CreatedHosts.Count}");
+            await coordinator.DisposeAsync();
+        }
+
+        // Case 5: Repeated synchronous cancel-race ProcessError still respects maxAutoRetries=1 and preserves attach-process-error reason.
+        {
+            var factory = new FakePreviewHostFactory();
+            for (var i = 0; i < 2; i++)
+            {
+                factory.EnqueueHost(host =>
+                {
+                    host.CustomEnsureAttachedAsync = (reqId, timeout, ct) =>
+                    {
+                        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.None);
+                        ct.Register(() =>
+                        {
+                            tcs.TrySetCanceled(ct);
+                            Thread.Sleep(30);
+                        });
+                        _ = Task.Run(async () =>
+                        {
+                            await Task.Delay(10);
+                            host.EmitProcessError(reqId, "sync-cancel-limit");
+                        });
+                        return tcs.Task;
+                    };
+                });
+            }
+
+            var coordinator = new PreviewHostSessionCoordinator(
+                factory,
+                attachTimeout: TimeSpan.FromSeconds(2),
+                defaultLoadTimeout: TimeSpan.FromSeconds(2),
+                officeLoadTimeout: TimeSpan.FromSeconds(2),
+                maxAutoRetries: 1);
+
+            var outcome = await coordinator.ExecuteLoadAsync(CreateRequest("req-sync-cancel-limit", 1, @"C:\test\sync-limit.pdf", () => true), CancellationToken.None);
+            Require(outcome.Status == PreviewHostLoadStatus.FailedHost && outcome.Attempts == 2 && outcome.RecoveryCount == 1 && factory.CreatedHosts.Count == 2,
+                $"Repeated sync-cancel-race ProcessError did not respect retry limit: status={outcome.Status} attempts={outcome.Attempts} recoveries={outcome.RecoveryCount} hosts={factory.CreatedHosts.Count}");
+            Require(outcome.Reason == "attach-process-error:sync-cancel-limit",
+                $"Expected exact failure reason 'attach-process-error:sync-cancel-limit', got '{outcome.Reason}'.");
+            await coordinator.DisposeAsync();
+        }
     }
 
     private static async Task VerifyPreviewHostServerAttachErrorCarriesRequestIdAsync()

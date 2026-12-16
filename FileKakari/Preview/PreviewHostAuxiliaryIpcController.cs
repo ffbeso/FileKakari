@@ -251,7 +251,7 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
                         : new HideCommand { PaneId = "active-pane" };
                     status = await _sender.SendAuxiliaryMessageAsync(command, _sendTimeout, sendCts.Token).ConfigureAwait(false);
                 }
-                catch (Exception ex) when (ex is ObjectDisposedException or System.IO.IOException or InvalidOperationException)
+                catch (Exception ex)
                 {
                     PreviewDiagnostics.Error("PreviewHostControl", $"Visibility IPC failed visible={visibleToSend}: {ex.Message}");
                     status = PreviewHostSendStatus.TransportError;
@@ -312,6 +312,7 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
             PreviewDiagnostics.Error("PreviewHostControl", $"Visibility pump unexpected error: {ex.Message}");
             lock (_gate)
             {
+                _visibilityPending = false;
                 _visibilityPumpRunning = false;
             }
         }
@@ -401,19 +402,13 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
                 }
             }
         }
-        catch (Exception ex) when (ex is ObjectDisposedException or System.IO.IOException or InvalidOperationException)
-        {
-            PreviewDiagnostics.Error("PreviewHostControl", $"Resize failed: {ex.Message}");
-            lock (_gate)
-            {
-                _resizePumpRunning = false;
-            }
-        }
         catch (Exception ex)
         {
             PreviewDiagnostics.Error("PreviewHostControl", $"Resize pump unexpected error: {ex.Message}");
             lock (_gate)
             {
+                _resizePending = false;
+                _resizeCorrection = false;
                 _resizePumpRunning = false;
             }
         }
@@ -470,6 +465,7 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
         _onBeforeResizeSend?.Invoke(isCorrection, requestId, generation, target, prevWidth, prevHeight);
 
         PreviewHostSendStatus status;
+        var threwException = false;
         try
         {
             status = await _sender.SendAuxiliaryMessageAsync(
@@ -483,6 +479,12 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
                 },
                 _sendTimeout,
                 sendCts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            threwException = true;
+            PreviewDiagnostics.Error("PreviewHostControl", $"Resize IPC failed target={target.WidthPx}x{target.HeightPx}: {ex.Message}");
+            status = PreviewHostSendStatus.TransportError;
         }
         finally
         {
@@ -513,7 +515,7 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
             }
         }
 
-        if (status != PreviewHostSendStatus.Sent && !isStaleEpoch)
+        if (!threwException && status != PreviewHostSendStatus.Sent && !isStaleEpoch)
         {
             PreviewDiagnostics.Error(
                 "PreviewHostControl",

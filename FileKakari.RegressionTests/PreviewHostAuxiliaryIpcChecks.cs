@@ -25,6 +25,8 @@ internal static class PreviewHostAuxiliaryIpcChecks
         await checkAsync("aux-ipc-normal-operations-never-restart-host", VerifyNormalAuxiliaryOperationsNoRestartAsync);
         await checkAsync("aux-ipc-visibility-preserved-after-reset", VerifyVisibilityPreservedAfterResetAsync);
         await checkAsync("aux-ipc-resize-preserved-after-reset", VerifyResizePreservedAfterResetAsync);
+        await checkAsync("aux-ipc-resize-exception-on-stale-epoch-preserves-new-pending", VerifyResizeExceptionOnStaleEpochPreservesNewPendingAsync);
+        await checkAsync("aux-ipc-visibility-exception-on-stale-epoch-preserves-new-pending", VerifyVisibilityExceptionOnStaleEpochPreservesNewPendingAsync);
     }
 
     private static async Task VerifySendLockTimeoutAndFaultDistinctionAsync()
@@ -797,6 +799,194 @@ internal static class PreviewHostAuxiliaryIpcChecks
             Require(controller2.LastSentWidthPx == 1100 && controller2.LastSentHeightPx == 820,
                 $"Controller did not record post-reset resize: {controller2.LastSentWidthPx}x{controller2.LastSentHeightPx}");
         }
+    }
+
+    private static async Task VerifyResizeExceptionOnStaleEpochPreservesNewPendingAsync()
+    {
+        // Case 1: Stale-epoch Resize throws IOException after Reset + new-epoch RequestResizeAsync.
+        await VerifyStaleResizeExceptionCaseAsync(
+            () => new IOException("simulated-stale-resize-io-error"),
+            (960, 720, 1.25));
+
+        // Case 2: Stale-epoch Resize throws an unexpected exception type after Reset + new-epoch RequestResizeAsync.
+        await VerifyStaleResizeExceptionCaseAsync(
+            () => new NotSupportedException("simulated-stale-resize-unexpected-error"),
+            (1024, 768, 1.5));
+
+        // Case 3: Same-epoch exception must stop without infinite retries.
+        var sameEpochSender = new FakeAuxiliarySender();
+        var sameEpochAttempts = 0;
+        sameEpochSender.SendHandler = (_, _) =>
+        {
+            Interlocked.Increment(ref sameEpochAttempts);
+            return Task.FromException<PreviewHostSendStatus>(new IOException("same-epoch-io-error"));
+        };
+
+        using (var sameEpochController = new PreviewHostAuxiliaryIpcController(
+            sameEpochSender,
+            canSendResize: () => true,
+            readResizeTarget: () => new PreviewHostResizeTarget(640, 480, 1.0, 1.0, IsValid: true),
+            sendTimeout: TimeSpan.FromSeconds(1),
+            resizeCoalesceDelay: TimeSpan.FromMilliseconds(5)))
+        {
+            await sameEpochController.RequestResizeAsync().WaitAsync(TimeSpan.FromSeconds(2));
+            Require(Volatile.Read(ref sameEpochAttempts) == 1,
+                $"Same-epoch resize exception must not retry infinitely (attempts={sameEpochAttempts}).");
+            Require(sameEpochController.LastSentWidthPx == -1,
+                $"Failed resize must not update LastSentWidthPx (got {sameEpochController.LastSentWidthPx}).");
+        }
+
+        // Case 4: Dispose while stale resize throws must not send any subsequent resize.
+        var disposedSender = new FakeAuxiliarySender();
+        var disposeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposeThrow = new TaskCompletionSource<PreviewHostSendStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposeCalls = 0;
+        disposedSender.SendHandler = (_, _) =>
+        {
+            if (Interlocked.Increment(ref disposeCalls) == 1)
+            {
+                disposeStarted.TrySetResult();
+                return disposeThrow.Task;
+            }
+            return Task.FromResult(PreviewHostSendStatus.Sent);
+        };
+
+        var disposedController = new PreviewHostAuxiliaryIpcController(
+            disposedSender,
+            canSendResize: () => true,
+            readResizeTarget: () => new PreviewHostResizeTarget(500, 400, 1.0, 1.0, IsValid: true),
+            sendTimeout: TimeSpan.FromSeconds(1),
+            resizeCoalesceDelay: TimeSpan.FromMilliseconds(5));
+
+        var pDispose = disposedController.RequestResizeAsync();
+        await disposeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        disposedController.Reset("reset-before-dispose");
+        _ = disposedController.RequestResizeAsync();
+        disposedController.Dispose();
+        disposeThrow.TrySetException(new IOException("throw-after-dispose"));
+        await pDispose.WaitAsync(TimeSpan.FromSeconds(2));
+        await disposedController.RequestResizeAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        Require(Volatile.Read(ref disposeCalls) == 1,
+            $"Disposed controller sent unexpected resize after stale exception (calls={disposeCalls}).");
+    }
+
+    private static async Task VerifyStaleResizeExceptionCaseAsync(
+        Func<Exception> exceptionFactory,
+        (int W, int H, double Dpi) newTarget)
+    {
+        var sender = new FakeAuxiliarySender();
+        var sentSizes = new ConcurrentQueue<(int W, int H)>();
+        var firstSendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstSend = new TaskCompletionSource<PreviewHostSendStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sendCount = 0;
+
+        sender.SendHandler = (msg, _) =>
+        {
+            if (msg is ResizeCommand r)
+            {
+                sentSizes.Enqueue((r.WidthPx, r.HeightPx));
+                if (Interlocked.Increment(ref sendCount) == 1)
+                {
+                    firstSendStarted.TrySetResult();
+                    return releaseFirstSend.Task;
+                }
+            }
+            return Task.FromResult(PreviewHostSendStatus.Sent);
+        };
+
+        var currentTarget = new PreviewHostResizeTarget(420, 310, 1.0, 1.0, IsValid: true);
+        using var controller = new PreviewHostAuxiliaryIpcController(
+            sender,
+            canSendResize: () => true,
+            readResizeTarget: () => currentTarget,
+            sendTimeout: TimeSpan.FromSeconds(1),
+            resizeCoalesceDelay: TimeSpan.FromMilliseconds(5));
+
+        var p1 = controller.RequestResizeAsync();
+        await firstSendStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        controller.Reset("reset-before-stale-resize-exception");
+        currentTarget = new PreviewHostResizeTarget(newTarget.W, newTarget.H, newTarget.Dpi, newTarget.Dpi, IsValid: true);
+        var p2 = controller.RequestResizeAsync();
+
+        releaseFirstSend.TrySetException(exceptionFactory());
+        await Task.WhenAll(p1, p2).WaitAsync(TimeSpan.FromSeconds(2));
+
+        var list = sentSizes.ToArray();
+        Require(list.Length == 2 && list[0] == (420, 310) && list[1] == (newTarget.W, newTarget.H),
+            $"New-epoch Resize was lost after stale-epoch exception ({exceptionFactory().GetType().Name}). Sent={string.Join(" -> ", list)}");
+        Require(controller.LastSentWidthPx == newTarget.W && controller.LastSentHeightPx == newTarget.H && controller.LastSentDpiX == newTarget.Dpi,
+            $"Controller did not record new-epoch Resize after stale-epoch exception: {controller.LastSentWidthPx}x{controller.LastSentHeightPx} dpi={controller.LastSentDpiX}");
+    }
+
+    private static async Task VerifyVisibilityExceptionOnStaleEpochPreservesNewPendingAsync()
+    {
+        // Case 1: Stale Hide throws IOException -> Reset -> Show must still be delivered.
+        await VerifyStaleVisibilityExceptionCaseAsync(() => new IOException("stale-visibility-io-error"));
+
+        // Case 2: Stale Hide throws unexpected exception type -> Reset -> Show must still be delivered.
+        await VerifyStaleVisibilityExceptionCaseAsync(() => new NotSupportedException("stale-visibility-unexpected-error"));
+
+        // Case 3: Same-epoch exception must stop without infinite retries.
+        var sameEpochSender = new FakeAuxiliarySender();
+        var sameEpochAttempts = 0;
+        sameEpochSender.SendHandler = (_, _) =>
+        {
+            Interlocked.Increment(ref sameEpochAttempts);
+            return Task.FromException<PreviewHostSendStatus>(new NotSupportedException("same-epoch-visibility-error"));
+        };
+
+        using (var controller = new PreviewHostAuxiliaryIpcController(
+            sameEpochSender,
+            canSendResize: () => true,
+            readResizeTarget: () => new PreviewHostResizeTarget(100, 100, 1.0, 1.0, IsValid: true),
+            sendTimeout: TimeSpan.FromSeconds(1),
+            resizeCoalesceDelay: TimeSpan.FromMilliseconds(5)))
+        {
+            await controller.RequestVisibilityAsync(true).WaitAsync(TimeSpan.FromSeconds(2));
+            Require(Volatile.Read(ref sameEpochAttempts) == 1,
+                $"Same-epoch visibility exception must not retry infinitely (attempts={sameEpochAttempts}).");
+        }
+    }
+
+    private static async Task VerifyStaleVisibilityExceptionCaseAsync(Func<Exception> exceptionFactory)
+    {
+        var sender = new FakeAuxiliarySender();
+        var sentTypes = new ConcurrentQueue<string>();
+        var firstSendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstSend = new TaskCompletionSource<PreviewHostSendStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sendCount = 0;
+
+        sender.SendHandler = (msg, _) =>
+        {
+            sentTypes.Enqueue(msg.Type);
+            if (Interlocked.Increment(ref sendCount) == 1)
+            {
+                firstSendStarted.TrySetResult();
+                return releaseFirstSend.Task;
+            }
+            return Task.FromResult(PreviewHostSendStatus.Sent);
+        };
+
+        using var controller = new PreviewHostAuxiliaryIpcController(
+            sender,
+            canSendResize: () => true,
+            readResizeTarget: () => new PreviewHostResizeTarget(100, 100, 1.0, 1.0, IsValid: true),
+            sendTimeout: TimeSpan.FromSeconds(1),
+            resizeCoalesceDelay: TimeSpan.FromMilliseconds(5));
+
+        var p1 = controller.RequestVisibilityAsync(false);
+        await firstSendStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        controller.Reset("reset-before-stale-visibility-exception");
+        var p2 = controller.RequestVisibilityAsync(true);
+
+        releaseFirstSend.TrySetException(exceptionFactory());
+        await Task.WhenAll(p1, p2).WaitAsync(TimeSpan.FromSeconds(2));
+
+        var list = sentTypes.ToArray();
+        Require(list.SequenceEqual(["Hide", "Show"]),
+            $"New-epoch Show was lost after stale-epoch Visibility exception ({exceptionFactory().GetType().Name}). Sent={string.Join(" -> ", list)}");
     }
 
     private static PreviewHostLoadRequest CreateRequest(string requestId, int generation, string path)

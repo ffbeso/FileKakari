@@ -27,6 +27,7 @@ internal static class PreviewHostUnloadReleaseChecks
         await checkAsync("unload-concurrent-release-while-host-terminating-never-false-succeeds", () => VerifyConcurrentReleaseWhileHostTerminatingAsync(fixturesDirectory));
         await checkAsync("unload-normal-comm-failure-tracks-unconfirmed-host-for-subsequent-release", () => VerifyNormalUnloadFailureTracksUnconfirmedHostAsync(fixturesDirectory));
         await checkAsync("preview-async-clear-preserves-newer-preview-state-after-host-a-exit", () => VerifyAsyncClearPreservesNewerPreviewStateAsync(fixturesDirectory));
+        await checkAsync("preview-clear-webview-skips-stale-stop-when-owner-changed", VerifyClearWebViewStopOwnershipGuardAsync);
         await checkAsync("process-manager-strict-exit-confirmation-and-concurrent-dispose", VerifyProcessManagerStrictExitConfirmationAsync);
     }
 
@@ -1196,6 +1197,80 @@ internal static class PreviewHostUnloadReleaseChecks
 
         public Task<IPreviewHostInstance?> CreateAndStartAsync(CancellationToken cancellationToken)
             => _creators.Count > 0 ? _creators.Dequeue().Invoke() : Task.FromResult<IPreviewHostInstance?>(null);
+    }
+
+    private static async Task VerifyClearWebViewStopOwnershipGuardAsync()
+    {
+        // Case 1: New WebView navigation starts while media stop JS is awaiting -> Stop() MUST NOT be called.
+        var currentReqId = "req-video-A";
+        var navGen = 1;
+        var staleStopCalls = 0;
+        var jsStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishJs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var clearReqId = currentReqId;
+        var clearNavGen = navGen;
+        var staleStopTask = FileKakari.MainWindow.StopWebViewMediaIfOwnerAsync(
+            async () =>
+            {
+                jsStarted.TrySetResult();
+                await finishJs.Task;
+            },
+            TimeSpan.FromSeconds(2),
+            () => clearNavGen == Volatile.Read(ref navGen) && string.Equals(clearReqId, currentReqId, StringComparison.Ordinal),
+            () => Interlocked.Increment(ref staleStopCalls));
+
+        await jsStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Transition to new WebView preview B while A's stop JS is still in flight.
+        Interlocked.Increment(ref navGen);
+        currentReqId = "req-pdf-B";
+        finishJs.TrySetResult();
+
+        var staleStopped = await staleStopTask.WaitAsync(TimeSpan.FromSeconds(2));
+        Require(!staleStopped && Volatile.Read(ref staleStopCalls) == 0,
+            $"Stale ClearWebViewAsync called CoreWebView2.Stop() after new navigation started (stopped={staleStopped}, calls={staleStopCalls}).");
+
+        // Case 2: Timeout during media stop JS after new navigation started -> Stop() MUST NOT be called.
+        var timeoutStaleStopCalls = 0;
+        var timeoutClearGen = Volatile.Read(ref navGen);
+        var timeoutClearReq = currentReqId;
+        var neverCompletingJs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timeoutStaleTask = FileKakari.MainWindow.StopWebViewMediaIfOwnerAsync(
+            () => neverCompletingJs.Task,
+            TimeSpan.FromMilliseconds(50),
+            () => timeoutClearGen == Volatile.Read(ref navGen) && string.Equals(timeoutClearReq, currentReqId, StringComparison.Ordinal),
+            () => Interlocked.Increment(ref timeoutStaleStopCalls));
+
+        Interlocked.Increment(ref navGen);
+        currentReqId = "req-pdf-C";
+        var timeoutStaleStopped = await timeoutStaleTask.WaitAsync(TimeSpan.FromSeconds(2));
+        Require(!timeoutStaleStopped && Volatile.Read(ref timeoutStaleStopCalls) == 0,
+            $"Timed-out stale ClearWebViewAsync called CoreWebView2.Stop() after owner changed (stopped={timeoutStaleStopped}, calls={timeoutStaleStopCalls}).");
+
+        // Case 3: Normal media stop while still owner -> Stop() MUST be called once.
+        var normalStopCalls = 0;
+        var normalClearGen = Volatile.Read(ref navGen);
+        var normalClearReq = currentReqId;
+        var normalStopped = await FileKakari.MainWindow.StopWebViewMediaIfOwnerAsync(
+            () => Task.CompletedTask,
+            TimeSpan.FromSeconds(2),
+            () => normalClearGen == Volatile.Read(ref navGen) && string.Equals(normalClearReq, currentReqId, StringComparison.Ordinal),
+            () => Interlocked.Increment(ref normalStopCalls));
+        Require(normalStopped && Volatile.Read(ref normalStopCalls) == 1,
+            $"Normal media stop did not call CoreWebView2.Stop() once (stopped={normalStopped}, calls={normalStopCalls}).");
+
+        // Case 4: Timeout during media stop JS while still owner -> Stop() MUST still be called once.
+        var timeoutOwnerStopCalls = 0;
+        var timeoutErrorLogged = false;
+        var timeoutOwnerStopped = await FileKakari.MainWindow.StopWebViewMediaIfOwnerAsync(
+            () => neverCompletingJs.Task,
+            TimeSpan.FromMilliseconds(50),
+            () => normalClearGen == Volatile.Read(ref navGen) && string.Equals(normalClearReq, currentReqId, StringComparison.Ordinal),
+            () => Interlocked.Increment(ref timeoutOwnerStopCalls),
+            msg => { if (msg.Contains("timed out", StringComparison.OrdinalIgnoreCase)) timeoutErrorLogged = true; });
+        Require(timeoutOwnerStopped && Volatile.Read(ref timeoutOwnerStopCalls) == 1 && timeoutErrorLogged,
+            $"Timed-out media stop while still owner did not execute Stop() (stopped={timeoutOwnerStopped}, calls={timeoutOwnerStopCalls}, logged={timeoutErrorLogged}).");
     }
 
     private sealed class ControlledExitHostFactory : IPreviewHostFactory

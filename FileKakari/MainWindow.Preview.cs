@@ -2863,46 +2863,32 @@ public partial class MainWindow
 
         if (isMediaHtml)
         {
-            try
+            var js = @"(() => {
+                const media = document.querySelector('video, audio');
+                if (media) {
+                    media.pause();
+                    media.removeAttribute('src');
+                    media.load();
+                    return 'ok';
+                }
+                return 'no-media';
+            })()";
+            var stopped = await StopWebViewMediaIfOwnerAsync(
+                () => PreviewWebView.CoreWebView2.ExecuteScriptAsync(js),
+                TimeSpan.FromMilliseconds(2000),
+                () => IsCurrentWebViewClearOwner(requestId, activeGen),
+                () => PreviewWebView.CoreWebView2.Stop(),
+                error => PreviewDiagnostics.Error("PreviewWebView", error)).ConfigureAwait(true);
+            if (stopped)
             {
-                var js = @"(() => {
-                    const media = document.querySelector('video, audio');
-                    if (media) {
-                        media.pause();
-                        media.removeAttribute('src');
-                        media.load();
-                        return 'ok';
-                    }
-                    return 'no-media';
-                })()";
-                var jsTask = PreviewWebView.CoreWebView2.ExecuteScriptAsync(js);
-                var delayTask = Task.Delay(2000);
-                var completedTask = await Task.WhenAny(jsTask, delayTask);
-                if (completedTask == jsTask)
-                {
-                    await jsTask;
-                }
-                else
-                {
-                    PreviewDiagnostics.Error("PreviewWebView", "Media stop JS execution timed out.");
-                }
+                PreviewDiagnostics.Verbose("PreviewWebView", $"Media stopped\r\nreason=\"{reason}\"\r\ngeneration={activeGen}");
             }
-            catch (Exception ex)
+            else
             {
-                PreviewDiagnostics.Error("PreviewWebView", $"Media stop JS failed reason=\"{ex.Message}\"");
+                PreviewDiagnostics.Info(
+                    "PreviewWebView",
+                    $"ClearWebViewAsync skipped CoreWebView2.Stop requestId=\"{requestId}\" reason=\"owner-changed\" clearReason=\"{reason}\" currentRequestId=\"{_currentWebViewRequestId}\" clearGeneration={activeGen} currentNavigationGeneration={_webViewNavigationGeneration} previewGeneration={_previewGeneration}");
             }
-            finally
-            {
-                try
-                {
-                    PreviewWebView.CoreWebView2.Stop();
-                }
-                catch (Exception ex)
-                {
-                    PreviewDiagnostics.Error("PreviewWebView", $"CoreWebView2.Stop failed reason=\"{ex.Message}\"");
-                }
-            }
-            PreviewDiagnostics.Verbose("PreviewWebView", $"Media stopped\r\nreason=\"{reason}\"\r\ngeneration={activeGen}");
         }
 
         if (!IsCurrentWebViewClearOwner(requestId, activeGen))
@@ -2952,6 +2938,51 @@ public partial class MainWindow
     {
         return navigationGeneration == _webViewNavigationGeneration
             && string.Equals(requestId, _currentWebViewRequestId, StringComparison.Ordinal);
+    }
+
+    internal static async Task<bool> StopWebViewMediaIfOwnerAsync(
+        Func<Task> executeStopScriptAsync,
+        TimeSpan scriptTimeout,
+        Func<bool> isStillClearOwner,
+        Action stopWebView,
+        Action<string>? onError = null)
+    {
+        var stopCalled = false;
+        try
+        {
+            var jsTask = executeStopScriptAsync();
+            var delayTask = Task.Delay(scriptTimeout);
+            var completedTask = await Task.WhenAny(jsTask, delayTask).ConfigureAwait(true);
+            if (completedTask == jsTask)
+            {
+                await jsTask.ConfigureAwait(true);
+            }
+            else
+            {
+                onError?.Invoke("Media stop JS execution timed out.");
+            }
+        }
+        catch (Exception ex)
+        {
+            onError?.Invoke($"Media stop JS failed reason=\"{ex.Message}\"");
+        }
+        finally
+        {
+            if (isStillClearOwner())
+            {
+                stopCalled = true;
+                try
+                {
+                    stopWebView();
+                }
+                catch (Exception ex)
+                {
+                    onError?.Invoke($"CoreWebView2.Stop failed reason=\"{ex.Message}\"");
+                }
+            }
+        }
+
+        return stopCalled;
     }
 
     private void ClearWebViewForShutdown()

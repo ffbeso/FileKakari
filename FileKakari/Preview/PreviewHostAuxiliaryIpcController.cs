@@ -73,6 +73,7 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
     private bool _resizeCorrection;
     private string? _resizeRequestId;
     private int _resizeGeneration;
+    private bool _resizePumpRunning;
     private Task? _resizePump;
     private CancellationTokenSource? _activeResizeSendCts;
 
@@ -80,6 +81,7 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
     private bool _visibilityPending;
     private bool _desiredVisible;
     private long _visibilitySequence;
+    private bool _visibilityPumpRunning;
     private Task? _visibilityPump;
     private CancellationTokenSource? _activeVisibilitySendCts;
 
@@ -119,12 +121,13 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
 
             // Coalesce onto the single visibility pump without cancelling an in-flight write
             // (cancelling a healthy write would unnecessarily disconnect the host).
-            if (_visibilityPump is null || _visibilityPump.IsCompleted)
+            if (!_visibilityPumpRunning)
             {
+                _visibilityPumpRunning = true;
                 _visibilityPump = FlushVisibilityAsync();
             }
 
-            return _visibilityPump;
+            return _visibilityPump!;
         }
     }
 
@@ -158,12 +161,13 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
             }
             _resizeSequence++;
 
-            if (_resizePump is null || _resizePump.IsCompleted)
+            if (!_resizePumpRunning)
             {
+                _resizePumpRunning = true;
                 _resizePump = FlushResizeAsync();
             }
 
-            return _resizePump;
+            return _resizePump!;
         }
     }
 
@@ -213,72 +217,102 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
 
     private async Task FlushVisibilityAsync()
     {
-        while (true)
+        try
         {
-            bool visibleToSend;
-            long epochSnapshot;
-            long sequenceSnapshot;
-            CancellationTokenSource sendCts;
+            while (true)
+            {
+                bool visibleToSend;
+                long epochSnapshot;
+                long sequenceSnapshot;
+                CancellationTokenSource sendCts;
 
-            lock (_gate)
-            {
-                if (_disposed || !_visibilityPending || !_sender.IsConnected)
-                {
-                    _visibilityPending = false;
-                    return;
-                }
-
-                visibleToSend = _desiredVisible;
-                epochSnapshot = _stateEpoch;
-                sequenceSnapshot = _visibilitySequence;
-                _visibilityPending = false;
-                sendCts = new CancellationTokenSource();
-                _activeVisibilitySendCts = sendCts;
-            }
-
-            PreviewHostSendStatus status;
-            try
-            {
-                IpcMessageBase command = visibleToSend
-                    ? new ShowCommand { PaneId = "active-pane" }
-                    : new HideCommand { PaneId = "active-pane" };
-                status = await _sender.SendAuxiliaryMessageAsync(command, _sendTimeout, sendCts.Token).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is ObjectDisposedException or System.IO.IOException or InvalidOperationException)
-            {
-                PreviewDiagnostics.Error("PreviewHostControl", $"Visibility IPC failed visible={visibleToSend}: {ex.Message}");
-                status = PreviewHostSendStatus.TransportError;
-            }
-            finally
-            {
                 lock (_gate)
                 {
-                    if (ReferenceEquals(_activeVisibilitySendCts, sendCts))
+                    if (_disposed || !_visibilityPending || !_sender.IsConnected)
                     {
-                        _activeVisibilitySendCts = null;
+                        _visibilityPending = false;
+                        _visibilityPumpRunning = false;
+                        return;
+                    }
+
+                    visibleToSend = _desiredVisible;
+                    epochSnapshot = _stateEpoch;
+                    sequenceSnapshot = _visibilitySequence;
+                    _visibilityPending = false;
+                    sendCts = new CancellationTokenSource();
+                    _activeVisibilitySendCts = sendCts;
+                }
+
+                PreviewHostSendStatus status;
+                try
+                {
+                    IpcMessageBase command = visibleToSend
+                        ? new ShowCommand { PaneId = "active-pane" }
+                        : new HideCommand { PaneId = "active-pane" };
+                    status = await _sender.SendAuxiliaryMessageAsync(command, _sendTimeout, sendCts.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is ObjectDisposedException or System.IO.IOException or InvalidOperationException)
+                {
+                    PreviewDiagnostics.Error("PreviewHostControl", $"Visibility IPC failed visible={visibleToSend}: {ex.Message}");
+                    status = PreviewHostSendStatus.TransportError;
+                }
+                finally
+                {
+                    lock (_gate)
+                    {
+                        if (ReferenceEquals(_activeVisibilitySendCts, sendCts))
+                        {
+                            _activeVisibilitySendCts = null;
+                        }
+                    }
+                    sendCts.Dispose();
+                }
+
+                lock (_gate)
+                {
+                    if (_disposed)
+                    {
+                        _visibilityPending = false;
+                        _visibilityPumpRunning = false;
+                        return;
+                    }
+
+                    if (epochSnapshot != _stateEpoch)
+                    {
+                        // Ignore the stale epoch's completion status, but continue flushing if a newer
+                        // epoch registered a pending visibility request after Reset().
+                        if (_visibilityPending && _sender.IsConnected)
+                        {
+                            continue;
+                        }
+
+                        _visibilityPending = false;
+                        _visibilityPumpRunning = false;
+                        return;
+                    }
+
+                    if (status is PreviewHostSendStatus.Disposed or PreviewHostSendStatus.Disconnected or PreviewHostSendStatus.TransportError or PreviewHostSendStatus.TimedOutDuringWrite)
+                    {
+                        _visibilityPending = false;
+                        _visibilityPumpRunning = false;
+                        return;
+                    }
+
+                    // Never loop infinitely on failure; only continue if a newer visibility toggle arrived.
+                    if (!_visibilityPending || _visibilitySequence == sequenceSnapshot)
+                    {
+                        _visibilityPumpRunning = false;
+                        return;
                     }
                 }
-                sendCts.Dispose();
             }
-
+        }
+        catch (Exception ex)
+        {
+            PreviewDiagnostics.Error("PreviewHostControl", $"Visibility pump unexpected error: {ex.Message}");
             lock (_gate)
             {
-                if (_disposed || epochSnapshot != _stateEpoch)
-                {
-                    return;
-                }
-
-                // Never loop infinitely on failure; only continue if a newer visibility toggle arrived.
-                if (!_visibilityPending || _visibilitySequence == sequenceSnapshot)
-                {
-                    return;
-                }
-
-                if (status is PreviewHostSendStatus.Disposed or PreviewHostSendStatus.Disconnected or PreviewHostSendStatus.TransportError or PreviewHostSendStatus.TimedOutDuringWrite)
-                {
-                    _visibilityPending = false;
-                    return;
-                }
+                _visibilityPumpRunning = false;
             }
         }
     }
@@ -293,6 +327,7 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
                 {
                     if (_disposed || !_resizePending)
                     {
+                        _resizePumpRunning = false;
                         return;
                     }
                 }
@@ -313,6 +348,7 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
                 {
                     if (_disposed || !_resizePending)
                     {
+                        _resizePumpRunning = false;
                         return;
                     }
 
@@ -325,26 +361,65 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
                     _resizeCorrection = false;
                 }
 
-                var status = await SendCurrentResizeAsync(isCorrection, requestId, generation, epochSnapshot, sequenceSnapshot);
-                if (status is PreviewHostSendStatus.Disposed or PreviewHostSendStatus.Disconnected or PreviewHostSendStatus.TransportError or PreviewHostSendStatus.TimedOutDuringWrite)
+                var (status, staleEpoch) = await SendCurrentResizeAsync(isCorrection, requestId, generation, epochSnapshot, sequenceSnapshot);
+                lock (_gate)
                 {
-                    // Stop flushing on dead host; do not retry infinitely.
-                    lock (_gate)
+                    if (_disposed)
                     {
                         _resizePending = false;
                         _resizeCorrection = false;
+                        _resizePumpRunning = false;
+                        return;
                     }
-                    return;
+
+                    if (staleEpoch || epochSnapshot != _stateEpoch)
+                    {
+                        // Ignore stale-epoch outcome without clearing newer-epoch pending resize requests.
+                        if (_resizePending)
+                        {
+                            continue;
+                        }
+
+                        _resizePumpRunning = false;
+                        return;
+                    }
+
+                    if (status is PreviewHostSendStatus.Disposed or PreviewHostSendStatus.Disconnected or PreviewHostSendStatus.TransportError or PreviewHostSendStatus.TimedOutDuringWrite)
+                    {
+                        // Stop flushing on dead host; do not retry infinitely.
+                        _resizePending = false;
+                        _resizeCorrection = false;
+                        _resizePumpRunning = false;
+                        return;
+                    }
+
+                    if (!_resizePending)
+                    {
+                        _resizePumpRunning = false;
+                        return;
+                    }
                 }
             }
         }
         catch (Exception ex) when (ex is ObjectDisposedException or System.IO.IOException or InvalidOperationException)
         {
             PreviewDiagnostics.Error("PreviewHostControl", $"Resize failed: {ex.Message}");
+            lock (_gate)
+            {
+                _resizePumpRunning = false;
+            }
+        }
+        catch (Exception ex)
+        {
+            PreviewDiagnostics.Error("PreviewHostControl", $"Resize pump unexpected error: {ex.Message}");
+            lock (_gate)
+            {
+                _resizePumpRunning = false;
+            }
         }
     }
 
-    private async Task<PreviewHostSendStatus> SendCurrentResizeAsync(
+    private async Task<(PreviewHostSendStatus Status, bool StaleEpoch)> SendCurrentResizeAsync(
         bool isCorrection,
         string? requestId,
         int generation,
@@ -353,13 +428,13 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
     {
         if (!_sender.IsConnected || !_canSendResize())
         {
-            return PreviewHostSendStatus.Disconnected;
+            return (PreviewHostSendStatus.Disconnected, false);
         }
 
         var target = _readResizeTarget();
         if (!target.IsValid)
         {
-            return PreviewHostSendStatus.CanceledBeforeLock;
+            return (PreviewHostSendStatus.CanceledBeforeLock, false);
         }
 
         int prevWidth;
@@ -367,9 +442,14 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
         CancellationTokenSource sendCts;
         lock (_gate)
         {
-            if (_disposed || epochSnapshot != _stateEpoch)
+            if (_disposed)
             {
-                return PreviewHostSendStatus.Disposed;
+                return (PreviewHostSendStatus.Disposed, false);
+            }
+
+            if (epochSnapshot != _stateEpoch)
+            {
+                return (PreviewHostSendStatus.CanceledBeforeLock, true);
             }
 
             if (!isCorrection
@@ -378,7 +458,7 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
                 && target.DpiX == _lastSentDpiX
                 && target.DpiY == _lastSentDpiY)
             {
-                return PreviewHostSendStatus.Sent;
+                return (PreviewHostSendStatus.Sent, false);
             }
 
             prevWidth = _lastSentWidthPx;
@@ -416,32 +496,31 @@ public sealed class PreviewHostAuxiliaryIpcController : IDisposable
             sendCts.Dispose();
         }
 
-        if (status == PreviewHostSendStatus.Sent)
+        bool isStaleEpoch;
+        lock (_gate)
         {
-            lock (_gate)
+            isStaleEpoch = epochSnapshot != _stateEpoch;
+            if (status == PreviewHostSendStatus.Sent
+                && !_disposed
+                && !isStaleEpoch
+                && sequenceSnapshot >= _lastAppliedResizeSequence)
             {
-                // Update last-sent state ONLY when the send succeeded and neither a reset/host-swap
-                // nor a newer completed resize has superseded this sequence.
-                if (!_disposed
-                    && epochSnapshot == _stateEpoch
-                    && sequenceSnapshot >= _lastAppliedResizeSequence)
-                {
-                    _lastSentWidthPx = target.WidthPx;
-                    _lastSentHeightPx = target.HeightPx;
-                    _lastSentDpiX = target.DpiX;
-                    _lastSentDpiY = target.DpiY;
-                    _lastAppliedResizeSequence = sequenceSnapshot;
-                }
+                _lastSentWidthPx = target.WidthPx;
+                _lastSentHeightPx = target.HeightPx;
+                _lastSentDpiX = target.DpiX;
+                _lastSentDpiY = target.DpiY;
+                _lastAppliedResizeSequence = sequenceSnapshot;
             }
         }
-        else
+
+        if (status != PreviewHostSendStatus.Sent && !isStaleEpoch)
         {
             PreviewDiagnostics.Error(
                 "PreviewHostControl",
                 $"Resize send did not succeed status={status} target={target.WidthPx}x{target.HeightPx} HostPID={_sender.HostProcessId}");
         }
 
-        return status;
+        return (status, isStaleEpoch);
     }
 
     private static void SafeCancel(CancellationTokenSource? cts)

@@ -23,6 +23,8 @@ internal static class PreviewHostAuxiliaryIpcChecks
         await checkAsync("aux-ipc-host-swap-isolates-old-requests", VerifyHostSwapIsolatesOldRequestsAsync);
         await checkAsync("aux-ipc-write-fault-recovers-on-next-load-and-unload-releases-host", VerifyWriteFaultRecoveryAndUnloadHandlingAsync);
         await checkAsync("aux-ipc-normal-operations-never-restart-host", VerifyNormalAuxiliaryOperationsNoRestartAsync);
+        await checkAsync("aux-ipc-visibility-preserved-after-reset", VerifyVisibilityPreservedAfterResetAsync);
+        await checkAsync("aux-ipc-resize-preserved-after-reset", VerifyResizePreservedAfterResetAsync);
     }
 
     private static async Task VerifySendLockTimeoutAndFaultDistinctionAsync()
@@ -628,6 +630,172 @@ internal static class PreviewHostAuxiliaryIpcChecks
             await coordinator.DisposeAsync();
             await serverTask;
             stopServerCts.Dispose();
+        }
+    }
+
+    private static async Task VerifyVisibilityPreservedAfterResetAsync()
+    {
+        // Case A: Hide -> Reset -> Show must send Show after Hide completes.
+        await RunVisibilityResetSequenceAsync(initialVisible: false, afterResetVisible: true, expectedFinalType: "Show");
+
+        // Case B: Show -> Reset -> Hide must send Hide after Show completes.
+        await RunVisibilityResetSequenceAsync(initialVisible: true, afterResetVisible: false, expectedFinalType: "Hide");
+
+        // Case C: Rapid repeated pump-exit vs RequestVisibilityAsync race must never strand the final state.
+        {
+            var sender = new FakeAuxiliarySender();
+            var received = new ConcurrentQueue<string>();
+            sender.SendHandler = async (msg, _) =>
+            {
+                await Task.Yield();
+                received.Enqueue(msg.Type);
+                return PreviewHostSendStatus.Sent;
+            };
+
+            using var controller = new PreviewHostAuxiliaryIpcController(
+                sender,
+                canSendResize: () => true,
+                readResizeTarget: () => new PreviewHostResizeTarget(800, 600, 1.0, 1.0, true));
+
+            for (var i = 0; i < 200; i++)
+            {
+                var p1 = controller.RequestVisibilityAsync(i % 2 == 0);
+                controller.Reset($"race-{i}");
+                var p2 = controller.RequestVisibilityAsync(i % 2 != 0);
+                await Task.WhenAll(p1, p2).WaitAsync(TimeSpan.FromSeconds(2));
+            }
+
+            var finalPump = controller.RequestVisibilityAsync(true);
+            await finalPump.WaitAsync(TimeSpan.FromSeconds(2));
+            var all = received.ToArray();
+            Require(all.Length > 0 && all[^1] == "Show", $"Visibility pump race stranded final Show. Last={(all.Length > 0 ? all[^1] : "none")}");
+        }
+    }
+
+    private static async Task RunVisibilityResetSequenceAsync(bool initialVisible, bool afterResetVisible, string expectedFinalType)
+    {
+        var sender = new FakeAuxiliarySender();
+        var received = new ConcurrentQueue<string>();
+        var firstSendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstSend = new TaskCompletionSource<PreviewHostSendStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callCount = 0;
+
+        sender.SendHandler = (msg, _) =>
+        {
+            received.Enqueue(msg.Type);
+            if (Interlocked.Increment(ref callCount) == 1)
+            {
+                firstSendStarted.TrySetResult();
+                return releaseFirstSend.Task;
+            }
+            return Task.FromResult(PreviewHostSendStatus.Sent);
+        };
+
+        using var controller = new PreviewHostAuxiliaryIpcController(
+            sender,
+            canSendResize: () => true,
+            readResizeTarget: () => new PreviewHostResizeTarget(800, 600, 1.0, 1.0, true));
+
+        var firstPump = controller.RequestVisibilityAsync(initialVisible);
+        await firstSendStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Reset occurs while the first Show/Hide is still in flight, then the opposite visibility is requested.
+        controller.Reset("reset-during-visibility-send");
+        var secondPump = controller.RequestVisibilityAsync(afterResetVisible);
+
+        releaseFirstSend.TrySetResult(PreviewHostSendStatus.Sent);
+        await Task.WhenAll(firstPump, secondPump).WaitAsync(TimeSpan.FromSeconds(2));
+
+        var sentTypes = received.ToArray();
+        Require(sentTypes.Length == 2 && sentTypes[^1] == expectedFinalType,
+            $"Visibility request after Reset was lost. Sequence={string.Join(" -> ", sentTypes)}, expected final={expectedFinalType}.");
+    }
+
+    private static async Task VerifyResizePreservedAfterResetAsync()
+    {
+        var sender = new FakeAuxiliarySender();
+        var sentSizes = new ConcurrentQueue<(int W, int H)>();
+        var firstSendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstSend = new TaskCompletionSource<PreviewHostSendStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callCount = 0;
+
+        sender.SendHandler = (msg, _) =>
+        {
+            if (msg is ResizeCommand r)
+            {
+                sentSizes.Enqueue((r.WidthPx, r.HeightPx));
+                if (Interlocked.Increment(ref callCount) == 1)
+                {
+                    firstSendStarted.TrySetResult();
+                    return releaseFirstSend.Task;
+                }
+            }
+            return Task.FromResult(PreviewHostSendStatus.Sent);
+        };
+
+        var currentTarget = new PreviewHostResizeTarget(400, 300, 1.0, 1.0, IsValid: true);
+        using var controller = new PreviewHostAuxiliaryIpcController(
+            sender,
+            canSendResize: () => true,
+            readResizeTarget: () => currentTarget,
+            sendTimeout: TimeSpan.FromSeconds(1),
+            resizeCoalesceDelay: TimeSpan.FromMilliseconds(5));
+
+        var p1 = controller.RequestResizeAsync();
+        await firstSendStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Reset occurs while first resize is in flight, then a new resize is queued for the new epoch.
+        controller.Reset("reset-during-resize-send");
+        currentTarget = new PreviewHostResizeTarget(900, 700, 1.25, 1.25, IsValid: true);
+        var p2 = controller.RequestResizeAsync();
+
+        releaseFirstSend.TrySetResult(PreviewHostSendStatus.Sent);
+        await Task.WhenAll(p1, p2).WaitAsync(TimeSpan.FromSeconds(2));
+
+        var list = sentSizes.ToArray();
+        Require(list.Length == 2 && list[0] == (400, 300) && list[1] == (900, 700),
+            $"Resize request after Reset was lost or misordered. Sent={string.Join(" -> ", list)}");
+        Require(controller.LastSentWidthPx == 900 && controller.LastSentHeightPx == 700 && controller.LastSentDpiX == 1.25,
+            $"Controller did not record new-epoch Resize size/DPI: {controller.LastSentWidthPx}x{controller.LastSentHeightPx} dpi={controller.LastSentDpiX}");
+
+        // Case B: Reset occurs inside readResizeTarget before Send (previously returned Disposed and cleared new-epoch pending resize!)
+        var sender2 = new FakeAuxiliarySender();
+        var sentSizes2 = new ConcurrentQueue<(int W, int H)>();
+        sender2.SendHandler = (msg, _) =>
+        {
+            if (msg is ResizeCommand r) sentSizes2.Enqueue((r.WidthPx, r.HeightPx));
+            return Task.FromResult(PreviewHostSendStatus.Sent);
+        };
+
+        var resetInjected = false;
+        var target2 = new PreviewHostResizeTarget(320, 240, 1.0, 1.0, IsValid: true);
+        PreviewHostAuxiliaryIpcController? controller2 = null;
+        controller2 = new PreviewHostAuxiliaryIpcController(
+            sender2,
+            canSendResize: () => true,
+            readResizeTarget: () =>
+            {
+                if (!resetInjected)
+                {
+                    resetInjected = true;
+                    controller2!.Reset("reset-before-resize-send");
+                    target2 = new PreviewHostResizeTarget(1100, 820, 1.5, 1.5, IsValid: true);
+                    _ = controller2.RequestResizeAsync();
+                    return new PreviewHostResizeTarget(320, 240, 1.0, 1.0, IsValid: true);
+                }
+                return target2;
+            },
+            sendTimeout: TimeSpan.FromSeconds(1),
+            resizeCoalesceDelay: TimeSpan.FromMilliseconds(5));
+
+        using (controller2)
+        {
+            await controller2.RequestResizeAsync().WaitAsync(TimeSpan.FromSeconds(2));
+            var list2 = sentSizes2.ToArray();
+            Require(list2.SequenceEqual([(1100, 820)]),
+                $"New-epoch resize after pre-send Reset was lost. Sent={string.Join(" -> ", list2)}");
+            Require(controller2.LastSentWidthPx == 1100 && controller2.LastSentHeightPx == 820,
+                $"Controller did not record post-reset resize: {controller2.LastSentWidthPx}x{controller2.LastSentHeightPx}");
         }
     }
 

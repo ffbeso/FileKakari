@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
@@ -18,6 +19,7 @@ internal static class PreviewHostUnloadReleaseChecks
         await checkAsync("unload-release-retries-after-prelock-send-timeout-without-losing-request", () => VerifyUnloadRetriesAfterPreLockTimeoutAsync(fixturesDirectory));
         await checkAsync("unload-release-falls-back-to-host-disposal-when-ack-missing", () => VerifyUnloadAckMissingFallbackAndFailureNotificationAsync(fixturesDirectory));
         await checkAsync("unload-stale-request-does-not-clear-subsequent-load", () => VerifyStaleUnloadDoesNotAffectSubsequentLoadAsync(fixturesDirectory));
+        await checkAsync("unload-retry-race-before-pending-registration-never-sends-after-load-b", () => VerifyUnloadRetryRaceBeforeRegistrationAsync(fixturesDirectory));
         await checkAsync("process-manager-strict-exit-confirmation-and-concurrent-dispose", VerifyProcessManagerStrictExitConfirmationAsync);
     }
 
@@ -277,6 +279,7 @@ internal static class PreviewHostUnloadReleaseChecks
         public int HostStartCount { get; private set; }
         public PreviewHostProcessManager? ActiveManager { get; private set; }
         public ConcurrentQueue<string> ReceivedUnloadRequestIds { get; } = new();
+        public ConcurrentQueue<string> ReceivedCommands { get; } = new();
 
         public void Start()
         {
@@ -309,6 +312,7 @@ internal static class PreviewHostUnloadReleaseChecks
 
                     if (type == "LoadPreview")
                     {
+                        ReceivedCommands.Enqueue($"LoadPreview:{reqId}");
                         var path = doc.RootElement.GetProperty("filePath").GetString() ?? "";
                         AcquireFileLock(path);
                         await writer.WriteLineAsync(JsonSerializer.Serialize(new PreviewLoadedEvent
@@ -322,6 +326,7 @@ internal static class PreviewHostUnloadReleaseChecks
                     }
                     else if (type == "UnloadPreview")
                     {
+                        ReceivedCommands.Enqueue($"UnloadPreview:{reqId}");
                         ReceivedUnloadRequestIds.Enqueue(reqId);
                         if (_sendUnloadAck)
                         {
@@ -508,6 +513,120 @@ internal static class PreviewHostUnloadReleaseChecks
             public Task<PreviewHostSendStatus> SendUnloadPreviewDetailedAsync(string paneId, string requestId, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
                 => Task.FromResult(PreviewHostSendStatus.Sent); // Never emits PreviewUnloaded
             public Task DisposeAsync() => _releaseTask;
+        }
+    }
+
+    private static async Task VerifyUnloadRetryRaceBeforeRegistrationAsync(string fixturesDirectory)
+    {
+        // Deterministic race test for BOTH normal UnloadPreviewAsync and release EnsureUnloadedForReleaseAsync:
+        // Attempt 1 times out before _sendLock -> attempt 2 passes the loop-top generation check ->
+        // BEFORE PendingUnload registration, Load B starts, acquires _sendLock, sends LoadPreview(B), and completes ->
+        // Attempt 2 resumes: stale UnloadPreview MUST NOT be sent after Load B!
+        await VerifyUnloadRetryRaceCaseAsync(fixturesDirectory, isReleaseUnload: false);
+        await VerifyUnloadRetryRaceCaseAsync(fixturesDirectory, isReleaseUnload: true);
+    }
+
+    private static async Task VerifyUnloadRetryRaceCaseAsync(string fixturesDirectory, bool isReleaseUnload)
+    {
+        var label = isReleaseUnload ? "release" : "normal";
+        var fileA = Path.Combine(fixturesDirectory, $"unload-race-{label}-a-{Guid.NewGuid():N}.xlsx");
+        var fileB = Path.Combine(fixturesDirectory, $"unload-race-{label}-b-{Guid.NewGuid():N}.xlsx");
+        await File.WriteAllTextAsync(fileA, "file-a");
+        await File.WriteAllTextAsync(fileB, "file-b");
+
+        using var server = new RealPipeFileLockHostServer(fileA, unloadDelayMs: 0, sendUnloadAck: true);
+        server.Start();
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            server.Factory,
+            attachTimeout: TimeSpan.FromSeconds(1),
+            defaultLoadTimeout: TimeSpan.FromSeconds(3),
+            officeLoadTimeout: TimeSpan.FromSeconds(3),
+            maxAutoRetries: 1);
+
+        try
+        {
+            var loadA = await coordinator.ExecuteLoadAsync(CreateRequest($"req-race-{label}-a", 1, fileA), CancellationToken.None);
+            Require(loadA.Status == PreviewHostLoadStatus.Loaded && server.ActiveManager is not null,
+                $"Initial Load A ({label}) failed: {loadA.Status}");
+
+            var sendLock = GetSendLock(server.ActiveManager!);
+            await sendLock.WaitAsync();
+            var lockReleased = false;
+            Task<PreviewHostLoadOutcome>? loadBTask = null;
+
+            coordinator.OnBeforeRegisterUnloadForTest = async attempt =>
+            {
+                if (attempt != 2)
+                {
+                    return;
+                }
+
+                // Deterministically release _sendLock and execute Load B to completion in the exact
+                // window AFTER attempt 2's generation check and BEFORE PendingUnload registration.
+                if (!lockReleased)
+                {
+                    lockReleased = true;
+                    sendLock.Release();
+                }
+
+                loadBTask = coordinator.ExecuteLoadAsync(CreateRequest($"req-race-{label}-b", 2, fileB), CancellationToken.None);
+                var loadBOutcome = await loadBTask.WaitAsync(TimeSpan.FromSeconds(3));
+                Require(loadBOutcome.Status == PreviewHostLoadStatus.Loaded,
+                    $"Load B ({label}) failed during retry race window: {loadBOutcome.Status} ({loadBOutcome.Reason})");
+            };
+
+            try
+            {
+                if (isReleaseUnload)
+                {
+                    var unloadOutcome = await coordinator.EnsureUnloadedForReleaseAsync(
+                        "primary",
+                        $"unload-race-{label}",
+                        sendTimeout: TimeSpan.FromMilliseconds(50),
+                        ackTimeout: TimeSpan.FromSeconds(1));
+                    Require(unloadOutcome.Status == PreviewHostUnloadStatus.SupersededByNewLoad,
+                        $"Release unload ({label}) expected SupersededByNewLoad, got {unloadOutcome.Status} ({unloadOutcome.Reason}).");
+                }
+                else
+                {
+                    var unloadSent = await coordinator.UnloadPreviewAsync(
+                        "primary",
+                        $"unload-race-{label}",
+                        timeout: TimeSpan.FromMilliseconds(50));
+                    Require(!unloadSent,
+                        $"Normal unload ({label}) unexpectedly returned true (stale unload was sent after Load B!).");
+                }
+            }
+            finally
+            {
+                coordinator.OnBeforeRegisterUnloadForTest = null;
+                if (!lockReleased)
+                {
+                    lockReleased = true;
+                    sendLock.Release();
+                }
+            }
+
+            Require(loadBTask is not null && loadBTask.IsCompletedSuccessfully,
+                $"Deterministic hook did not execute Load B on retry attempt 2 ({label}).");
+
+            // Give the pipe a brief moment to flush any erroneously transmitted stale UnloadPreview.
+            await Task.Delay(50);
+
+            var commands = server.ReceivedCommands.ToArray();
+            var loadBIndex = Array.FindLastIndex(commands, c => c.StartsWith($"LoadPreview:req-race-{label}-b", StringComparison.Ordinal));
+            Require(loadBIndex >= 0, $"Server did not record Load B ({label}). Commands={string.Join(", ", commands)}");
+            var staleUnloadsAfterLoadB = commands.Skip(loadBIndex + 1).Where(c => c.StartsWith("UnloadPreview:", StringComparison.Ordinal)).ToArray();
+            Require(staleUnloadsAfterLoadB.Length == 0,
+                $"Stale UnloadPreview was sent AFTER Load B ({label})! Commands={string.Join(", ", commands)}");
+            Require(server.HostStartCount == 1 && coordinator.CurrentHost is { IsConnected: true },
+                $"Host was unnecessarily restarted during retry race ({label}, starts={server.HostStartCount}).");
+        }
+        finally
+        {
+            await coordinator.DisposeAsync();
+            await server.DisposeAsync();
         }
     }
 

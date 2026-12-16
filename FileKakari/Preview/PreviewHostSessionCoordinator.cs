@@ -154,6 +154,9 @@ public sealed class PreviewHostSessionCoordinator
 
     public IPreviewHostInstance? CurrentHost => Volatile.Read(ref _currentHost);
 
+    // Deterministic test hook invoked after the loop-top generation check and immediately before PendingUnload registration.
+    internal Func<int, Task>? OnBeforeRegisterUnloadForTest { get; set; }
+
     public TimeSpan GetLoadTimeout(string filePath)
     {
         var ext = Path.GetExtension(filePath);
@@ -193,7 +196,7 @@ public sealed class PreviewHostSessionCoordinator
             return false;
         }
 
-        var opSeq = Volatile.Read(ref _operationSequence);
+        var opSeq = GetCurrentOperationSequence();
         var effectiveTimeout = timeout ?? PreviewHostProcessManager.DefaultAuxiliarySendTimeout;
         var baseReqId = string.IsNullOrEmpty(requestId)
             ? $"unload-{Interlocked.Increment(ref _unloadRequestSequence)}"
@@ -201,7 +204,7 @@ public sealed class PreviewHostSessionCoordinator
 
         for (var attempt = 1; attempt <= 1 + MaxUnloadPreLockRetries; attempt++)
         {
-            if (_disposed || cancellationToken.IsCancellationRequested || Volatile.Read(ref _operationSequence) != opSeq)
+            if (_disposed || cancellationToken.IsCancellationRequested || GetCurrentOperationSequence() != opSeq)
             {
                 return false;
             }
@@ -212,60 +215,67 @@ public sealed class PreviewHostSessionCoordinator
             }
 
             var effectiveReqId = attempt == 1 ? baseReqId : $"{baseReqId}-r{attempt - 1}";
-            using var pendingUnload = new PendingUnload(host, effectiveReqId, opSeq, cancellationToken);
-            SetActiveUnload(pendingUnload);
+            if (OnBeforeRegisterUnloadForTest is { } beforeRegister)
+            {
+                await beforeRegister(attempt).ConfigureAwait(false);
+            }
 
-            PreviewHostSendStatus status;
+            using var pendingUnload = new PendingUnload(host, effectiveReqId, opSeq, cancellationToken);
+            if (!TryRegisterActiveUnload(pendingUnload, opSeq))
+            {
+                return false;
+            }
+
             try
             {
-                status = await host.SendUnloadPreviewDetailedAsync(
+                var status = await host.SendUnloadPreviewDetailedAsync(
                     paneId,
                     effectiveReqId,
                     effectiveTimeout,
                     pendingUnload.SendCancellationToken).ConfigureAwait(false);
+
+                if (status == PreviewHostSendStatus.Sent)
+                {
+                    return true;
+                }
+
+                if (_disposed || cancellationToken.IsCancellationRequested || GetCurrentOperationSequence() != opSeq)
+                {
+                    return false;
+                }
+
+                PreviewDiagnostics.Error(
+                    "PreviewHost",
+                    $"[Coordinator] UnloadPreview did not complete req=\"{effectiveReqId}\" attempt={attempt} hostPid={host.HostProcessId} status={status}");
+
+                if (status == PreviewHostSendStatus.TimedOutBeforeLock && attempt <= MaxUnloadPreLockRetries)
+                {
+                    try
+                    {
+                        await Task.Delay(UnloadPreLockRetryDelay, pendingUnload.SendCancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+
+                // Only invalidate the host when pipe framing/connection integrity is lost so locked file handles
+                // held by an unresponsive/broken PreviewHost process are released; never restart on pre-lock timeout/cancel.
+                if (status is PreviewHostSendStatus.TimedOutDuringWrite
+                    or PreviewHostSendStatus.CanceledDuringWrite
+                    or PreviewHostSendStatus.TransportError)
+                {
+                    await InvalidateHostAsync(host, $"unload-failed:{status}").ConfigureAwait(false);
+                }
+
+                return false;
             }
             finally
             {
                 ClearActiveUnload(pendingUnload);
             }
-
-            if (status == PreviewHostSendStatus.Sent)
-            {
-                return true;
-            }
-
-            if (_disposed || cancellationToken.IsCancellationRequested || Volatile.Read(ref _operationSequence) != opSeq)
-            {
-                return false;
-            }
-
-            PreviewDiagnostics.Error(
-                "PreviewHost",
-                $"[Coordinator] UnloadPreview did not complete req=\"{effectiveReqId}\" attempt={attempt} hostPid={host.HostProcessId} status={status}");
-
-            if (status == PreviewHostSendStatus.TimedOutBeforeLock && attempt <= MaxUnloadPreLockRetries)
-            {
-                try
-                {
-                    await Task.Delay(UnloadPreLockRetryDelay, pendingUnload.SendCancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    return false;
-                }
-                continue;
-            }
-
-            // Only invalidate the host when pipe framing/connection integrity is lost so locked file handles
-            // held by an unresponsive/broken PreviewHost process are released; never restart on pre-lock timeout/cancel.
-            if (status is PreviewHostSendStatus.TimedOutDuringWrite
-                or PreviewHostSendStatus.CanceledDuringWrite
-                or PreviewHostSendStatus.TransportError)
-            {
-                await InvalidateHostAsync(host, $"unload-failed:{status}").ConfigureAwait(false);
-            }
-
-            return false;
         }
 
         return false;
@@ -280,7 +290,7 @@ public sealed class PreviewHostSessionCoordinator
         CancellationToken cancellationToken = default)
     {
         CancelActiveAttempt("unload-for-release");
-        var opSeq = Volatile.Read(ref _operationSequence);
+        var opSeq = GetCurrentOperationSequence();
         var host = Volatile.Read(ref _currentHost);
         var baseReqId = string.IsNullOrEmpty(requestId)
             ? $"unload-release-{Interlocked.Increment(ref _unloadRequestSequence)}"
@@ -308,7 +318,7 @@ public sealed class PreviewHostSessionCoordinator
 
         for (var attempt = 1; attempt <= 1 + MaxUnloadPreLockRetries; attempt++)
         {
-            if (Volatile.Read(ref _operationSequence) != opSeq)
+            if (GetCurrentOperationSequence() != opSeq)
             {
                 return new PreviewHostUnloadOutcome(PreviewHostUnloadStatus.SupersededByNewLoad, lastReqId, attempts, hostPid, "superseded-before-send");
             }
@@ -322,8 +332,16 @@ public sealed class PreviewHostSessionCoordinator
             var effectiveReqId = attempt == 1 ? baseReqId : $"{baseReqId}-r{attempt - 1}";
             lastReqId = effectiveReqId;
 
+            if (OnBeforeRegisterUnloadForTest is { } beforeRegister)
+            {
+                await beforeRegister(attempt).ConfigureAwait(false);
+            }
+
             using var pendingUnload = new PendingUnload(host, effectiveReqId, opSeq, cancellationToken);
-            SetActiveUnload(pendingUnload);
+            if (!TryRegisterActiveUnload(pendingUnload, opSeq))
+            {
+                return new PreviewHostUnloadOutcome(PreviewHostUnloadStatus.SupersededByNewLoad, effectiveReqId, attempts, hostPid, "superseded-at-registration");
+            }
 
             try
             {
@@ -333,7 +351,7 @@ public sealed class PreviewHostSessionCoordinator
                     effectiveSendTimeout,
                     pendingUnload.SendCancellationToken).ConfigureAwait(false);
 
-                if (Volatile.Read(ref _operationSequence) != opSeq)
+                if (GetCurrentOperationSequence() != opSeq)
                 {
                     return new PreviewHostUnloadOutcome(PreviewHostUnloadStatus.SupersededByNewLoad, effectiveReqId, attempts, hostPid, "superseded-after-send");
                 }
@@ -352,7 +370,7 @@ public sealed class PreviewHostSessionCoordinator
                     }
                     catch (OperationCanceledException)
                     {
-                        if (Volatile.Read(ref _operationSequence) != opSeq)
+                        if (GetCurrentOperationSequence() != opSeq)
                         {
                             return new PreviewHostUnloadOutcome(PreviewHostUnloadStatus.SupersededByNewLoad, effectiveReqId, attempts, hostPid, "superseded-during-ack-wait");
                         }
@@ -392,7 +410,7 @@ public sealed class PreviewHostSessionCoordinator
                     }
                     catch (OperationCanceledException)
                     {
-                        if (Volatile.Read(ref _operationSequence) != opSeq)
+                        if (GetCurrentOperationSequence() != opSeq)
                         {
                             return new PreviewHostUnloadOutcome(PreviewHostUnloadStatus.SupersededByNewLoad, effectiveReqId, attempts, hostPid, "superseded-during-retry-delay");
                         }
@@ -424,7 +442,7 @@ public sealed class PreviewHostSessionCoordinator
         string failureReason,
         CancellationToken cancellationToken)
     {
-        if (Volatile.Read(ref _operationSequence) != opSeq)
+        if (GetCurrentOperationSequence() != opSeq)
         {
             return new PreviewHostUnloadOutcome(PreviewHostUnloadStatus.SupersededByNewLoad, requestId, attempts, targetHost.HostProcessId, "superseded-before-host-disposal");
         }
@@ -433,7 +451,7 @@ public sealed class PreviewHostSessionCoordinator
         await _hostGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (Volatile.Read(ref _operationSequence) != opSeq)
+            if (GetCurrentOperationSequence() != opSeq)
             {
                 return new PreviewHostUnloadOutcome(PreviewHostUnloadStatus.SupersededByNewLoad, requestId, attempts, targetHost.HostProcessId, "superseded-before-host-detach");
             }
@@ -480,8 +498,7 @@ public sealed class PreviewHostSessionCoordinator
         ArgumentNullException.ThrowIfNull(request);
 
         var totalSw = Stopwatch.StartNew();
-        Interlocked.Increment(ref _operationSequence);
-        CancelPendingUnloads("superseded-by-new-load");
+        AdvanceOperationSequenceAndCancelPendingUnloads("superseded-by-new-load");
         CancelActiveAttempt("superseded-by-new-request");
 
         var maxAttempts = 1 + _maxAutoRetries;
@@ -1069,16 +1086,43 @@ public sealed class PreviewHostSessionCoordinator
         active.TryComplete(AttemptResult.FailedHandler(evt));
     }
 
-    private void SetActiveUnload(PendingUnload pending)
+    private long GetCurrentOperationSequence()
+    {
+        lock (_unloadLock)
+        {
+            return _operationSequence;
+        }
+    }
+
+    private void AdvanceOperationSequenceAndCancelPendingUnloads(string reason)
+    {
+        PendingUnload? active;
+        lock (_unloadLock)
+        {
+            _operationSequence++;
+            active = _activeUnload;
+            _activeUnload = null;
+        }
+
+        active?.TryComplete(UnloadWaitResult.Superseded(reason));
+    }
+
+    private bool TryRegisterActiveUnload(PendingUnload pending, long expectedOpSeq)
     {
         PendingUnload? previous;
         lock (_unloadLock)
         {
+            if (_disposed || _operationSequence != expectedOpSeq)
+            {
+                return false;
+            }
+
             previous = _activeUnload;
             _activeUnload = pending;
         }
 
         previous?.TryComplete(UnloadWaitResult.Superseded("replaced-by-newer-unload"));
+        return true;
     }
 
     private void ClearActiveUnload(PendingUnload pending)

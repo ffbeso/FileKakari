@@ -271,4 +271,10 @@ public sealed class PreviewUnloadedEvent : IpcMessageBase
 
     [JsonPropertyName("paneId")]
     public string PaneId { get; set; } = "";
+
+    [JsonPropertyName("success")]
+    public bool Success { get; set; } = true;
+
+    [JsonPropertyName("errorMessage")]
+    public string ErrorMessage { get; set; } = "";
 }

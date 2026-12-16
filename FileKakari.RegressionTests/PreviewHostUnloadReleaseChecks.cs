@@ -20,6 +20,8 @@ internal static class PreviewHostUnloadReleaseChecks
         await checkAsync("unload-release-falls-back-to-host-disposal-when-ack-missing", () => VerifyUnloadAckMissingFallbackAndFailureNotificationAsync(fixturesDirectory));
         await checkAsync("unload-stale-request-does-not-clear-subsequent-load", () => VerifyStaleUnloadDoesNotAffectSubsequentLoadAsync(fixturesDirectory));
         await checkAsync("unload-retry-race-before-pending-registration-never-sends-after-load-b", () => VerifyUnloadRetryRaceBeforeRegistrationAsync(fixturesDirectory));
+        await checkAsync("unload-release-failure-state-persists-until-host-exits", () => VerifyReleaseFailureStatePersistsUntilHostExitsAsync(fixturesDirectory));
+        await checkAsync("unload-session-exception-reports-failure-and-triggers-host-termination-fallback", () => VerifyShellSessionUnloadExceptionTriggersFallbackAsync(fixturesDirectory));
         await checkAsync("process-manager-strict-exit-confirmation-and-concurrent-dispose", VerifyProcessManagerStrictExitConfirmationAsync);
     }
 
@@ -261,17 +263,26 @@ internal static class PreviewHostUnloadReleaseChecks
         private readonly string _lockFilePath;
         private readonly int _unloadDelayMs;
         private readonly bool _sendUnloadAck;
+        private readonly bool _unloadAckSuccess;
+        private readonly string _unloadAckError;
         private readonly CancellationTokenSource _cts = new();
         private readonly object _lockGate = new();
         private FileStream? _lockedHandle;
         private NamedPipeServerStream? _serverPipe;
         private Task? _serverTask;
 
-        public RealPipeFileLockHostServer(string lockFilePath, int unloadDelayMs, bool sendUnloadAck)
+        public RealPipeFileLockHostServer(
+            string lockFilePath,
+            int unloadDelayMs,
+            bool sendUnloadAck,
+            bool unloadAckSuccess = true,
+            string unloadAckError = "")
         {
             _lockFilePath = lockFilePath;
             _unloadDelayMs = unloadDelayMs;
             _sendUnloadAck = sendUnloadAck;
+            _unloadAckSuccess = unloadAckSuccess;
+            _unloadAckError = unloadAckError;
             Factory = new ServerHostFactory(this);
         }
 
@@ -334,11 +345,16 @@ internal static class PreviewHostUnloadReleaseChecks
                             {
                                 await Task.Delay(_unloadDelayMs, _cts.Token);
                             }
-                            ReleaseFileLock();
+                            if (_unloadAckSuccess)
+                            {
+                                ReleaseFileLock();
+                            }
                             await writer.WriteLineAsync(JsonSerializer.Serialize(new PreviewUnloadedEvent
                             {
                                 RequestId = reqId,
-                                PaneId = "primary"
+                                PaneId = "primary",
+                                Success = _unloadAckSuccess,
+                                ErrorMessage = _unloadAckError
                             }));
                             await writer.FlushAsync();
                         }
@@ -628,6 +644,153 @@ internal static class PreviewHostUnloadReleaseChecks
             await coordinator.DisposeAsync();
             await server.DisposeAsync();
         }
+    }
+
+    private static async Task VerifyReleaseFailureStatePersistsUntilHostExitsAsync(string fixturesDirectory)
+    {
+        var targetFile = Path.Combine(fixturesDirectory, $"unload-persist-fail-{Guid.NewGuid():N}.xlsx");
+        await File.WriteAllTextAsync(targetFile, "persist-failure-state");
+
+        var stuckFactory = new StuckDisposeHostFactory();
+        var coordinator = new PreviewHostSessionCoordinator(
+            stuckFactory,
+            attachTimeout: TimeSpan.FromSeconds(1),
+            defaultLoadTimeout: TimeSpan.FromSeconds(3),
+            officeLoadTimeout: TimeSpan.FromSeconds(3),
+            maxAutoRetries: 0);
+
+        try
+        {
+            var load = await coordinator.ExecuteLoadAsync(CreateRequest("req-persist-fail", 1, targetFile), CancellationToken.None);
+            Require(load.Status == PreviewHostLoadStatus.Loaded, $"Initial load failed: {load.Status}");
+
+            // Call #1 while host cannot terminate: MUST fail (IsReleased == false).
+            var first = await coordinator.EnsureUnloadedForReleaseAsync(
+                "primary",
+                "unload-persist-1",
+                sendTimeout: TimeSpan.FromMilliseconds(200),
+                ackTimeout: TimeSpan.FromMilliseconds(60),
+                hostExitTimeout: TimeSpan.FromMilliseconds(60));
+            Require(!first.IsReleased && first.Status == PreviewHostUnloadStatus.Failed,
+                $"1st release call on un-terminable host expected Failed/IsReleased=false, got {first.Status} (IsReleased={first.IsReleased}, reason={first.Reason}).");
+
+            // Call #2 immediately afterwards while host STILL cannot terminate:
+            // MUST NOT falsely succeed with NoActiveHost; MUST still return Failed/IsReleased=false!
+            var second = await coordinator.EnsureUnloadedForReleaseAsync(
+                "primary",
+                "unload-persist-2",
+                sendTimeout: TimeSpan.FromMilliseconds(200),
+                ackTimeout: TimeSpan.FromMilliseconds(60),
+                hostExitTimeout: TimeSpan.FromMilliseconds(60));
+            Require(!second.IsReleased && second.Status == PreviewHostUnloadStatus.Failed,
+                $"2nd consecutive release call on un-terminable host falsely succeeded: status={second.Status}, IsReleased={second.IsReleased}, reason={second.Reason}.");
+
+            // Now allow the stuck host to exit: next release call MUST confirm termination and recover cleanly!
+            stuckFactory.ReleaseStuckDispose();
+            var third = await coordinator.EnsureUnloadedForReleaseAsync(
+                "primary",
+                "unload-persist-3",
+                sendTimeout: TimeSpan.FromMilliseconds(200),
+                ackTimeout: TimeSpan.FromMilliseconds(60),
+                hostExitTimeout: TimeSpan.FromSeconds(2));
+            Require(third.IsReleased && third.Status == PreviewHostUnloadStatus.ReleasedByHostTermination,
+                $"3rd release call after host exit did not recover cleanly: status={third.Status}, IsReleased={third.IsReleased}, reason={third.Reason}.");
+
+            // Subsequent call with no active host and no unconfirmed hosts returns NoActiveHost.
+            var fourth = await coordinator.EnsureUnloadedForReleaseAsync(
+                "primary",
+                "unload-persist-4",
+                sendTimeout: TimeSpan.FromMilliseconds(200),
+                ackTimeout: TimeSpan.FromMilliseconds(60),
+                hostExitTimeout: TimeSpan.FromSeconds(2));
+            Require(fourth.IsReleased && fourth.Status == PreviewHostUnloadStatus.NoActiveHost,
+                $"4th release call after recovery expected NoActiveHost, got {fourth.Status} ({fourth.Reason}).");
+        }
+        finally
+        {
+            stuckFactory.ReleaseStuckDispose();
+            await coordinator.DisposeAsync();
+        }
+    }
+
+    private static async Task VerifyShellSessionUnloadExceptionTriggersFallbackAsync(string fixturesDirectory)
+    {
+        // Part 1: Direct ShellPreviewSession.Unload() exception check (must NOT report Success == true).
+        using (var session = new FileKakari.PreviewHost.ShellPreviewSession())
+        {
+            var throwingHandler = new ThrowingPreviewHandler();
+            typeof(FileKakari.PreviewHost.ShellPreviewSession)
+                .GetField("_currentHandler", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .SetValue(session, throwingHandler);
+            typeof(FileKakari.PreviewHost.ShellPreviewSession)
+                .GetField("_currentFilePath", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .SetValue(session, "dummy.xlsx");
+
+            var result = session.Unload("req-handler-throw");
+            Require(!result.Success && !string.IsNullOrWhiteSpace(result.ErrorMessage),
+                $"ShellPreviewSession.Unload() hid handler exception as success (Success={result.Success}, Error='{result.ErrorMessage}').");
+            Require(!session.HasActiveSession && string.IsNullOrEmpty(session.CurrentFilePath),
+                "ShellPreviewSession.Unload() did not clear session fields after handler exception.");
+        }
+
+        // Part 2: End-to-end real NamedPipe check when PreviewUnloaded reports Success=false:
+        // Coordinator MUST NOT accept it as UnloadedAckReceived; it must fall back to host termination and release the file lock.
+        var targetFile = Path.Combine(fixturesDirectory, $"unload-handler-err-{Guid.NewGuid():N}.xlsx");
+        await File.WriteAllTextAsync(targetFile, "preview-handler-unload-error");
+
+        using var server = new RealPipeFileLockHostServer(
+            targetFile,
+            unloadDelayMs: 0,
+            sendUnloadAck: true,
+            unloadAckSuccess: false,
+            unloadAckError: "HandlerUnload failed: simulated COM error");
+        server.Start();
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            server.Factory,
+            attachTimeout: TimeSpan.FromSeconds(1),
+            defaultLoadTimeout: TimeSpan.FromSeconds(3),
+            officeLoadTimeout: TimeSpan.FromSeconds(3),
+            maxAutoRetries: 0);
+
+        try
+        {
+            var load = await coordinator.ExecuteLoadAsync(CreateRequest("req-handler-err", 1, targetFile), CancellationToken.None);
+            Require(load.Status == PreviewHostLoadStatus.Loaded, $"Initial load failed: {load.Status}");
+            Require(!CanOpenExclusive(targetFile), "Test setup expected file to be locked while previewed.");
+
+            var outcome = await coordinator.EnsureUnloadedForReleaseAsync(
+                "primary",
+                "unload-handler-err-1",
+                sendTimeout: TimeSpan.FromSeconds(1),
+                ackTimeout: TimeSpan.FromSeconds(1),
+                hostExitTimeout: TimeSpan.FromSeconds(2));
+
+            Require(outcome.Status == PreviewHostUnloadStatus.ReleasedByHostTermination && outcome.IsReleased,
+                $"Expected ReleasedByHostTermination fallback on PreviewUnloaded(Success=false), got {outcome.Status} ({outcome.Reason}).");
+            Require(outcome.Reason.Contains("preview-unload-handler-failed", StringComparison.Ordinal),
+                $"Expected failure reason to retain unload handler failure context, got '{outcome.Reason}'.");
+            Require(coordinator.CurrentHost is null, "Broken host was not detached after PreviewUnloaded(Success=false) fallback.");
+            Require(CanOpenExclusive(targetFile), "File remained locked after fallback host termination.");
+            File.Delete(targetFile);
+            Require(!File.Exists(targetFile), "File could not be deleted after fallback host termination.");
+        }
+        finally
+        {
+            await coordinator.DisposeAsync();
+            await server.DisposeAsync();
+        }
+    }
+
+    private sealed class ThrowingPreviewHandler : FileKakari.PreviewHost.NativeMethods.IPreviewHandler
+    {
+        public void SetWindow(IntPtr hwnd, ref FileKakari.PreviewHost.NativeMethods.RECT rect) { }
+        public void SetRect(ref FileKakari.PreviewHost.NativeMethods.RECT rect) { }
+        public void DoPreview() { }
+        public void Unload() => throw new System.Runtime.InteropServices.COMException("Simulated COM Unload failure", unchecked((int)0x80004005));
+        public void SetFocus() { }
+        public void QueryFocus(out IntPtr phwnd) => phwnd = IntPtr.Zero;
+        public void TranslateAccelerator(ref FileKakari.PreviewHost.NativeMethods.MSG pmsg) { }
     }
 
     private static async Task VerifyProcessManagerStrictExitConfirmationAsync()

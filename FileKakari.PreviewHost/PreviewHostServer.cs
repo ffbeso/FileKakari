@@ -371,12 +371,14 @@ public sealed class PreviewHostServer : IDisposable
                         }
 
                         _loadedRequestId = "";
-                        _previewSession.Unload(unloadReqId);
-                        HostPerfLog.Write($"[Server.SendMessage] PreviewUnloaded req=\"{unloadReqId}\"");
+                        var unloadResult = _previewSession.Unload(unloadReqId);
+                        HostPerfLog.Write($"[Server.SendMessage] PreviewUnloaded req=\"{unloadReqId}\" success={unloadResult.Success} msg='{unloadResult.ErrorMessage}'");
                         _ = SendMessageAsync(new PreviewUnloadedEventMessage
                         {
                             RequestId = unloadReqId,
-                            PaneId = unloadPaneId
+                            PaneId = unloadPaneId,
+                            Success = unloadResult.Success,
+                            ErrorMessage = unloadResult.ErrorMessage
                         });
                     });
                     break;
@@ -776,4 +778,10 @@ internal sealed class PreviewUnloadedEventMessage : EventBase
 
     [JsonPropertyName("paneId")]
     public string PaneId { get; set; } = "";
+
+    [JsonPropertyName("success")]
+    public bool Success { get; set; } = true;
+
+    [JsonPropertyName("errorMessage")]
+    public string ErrorMessage { get; set; } = "";
 }

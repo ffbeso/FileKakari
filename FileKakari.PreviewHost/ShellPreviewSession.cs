@@ -26,6 +26,11 @@ public sealed class ShellPreviewSession : IDisposable
         public long ElapsedMs;
     }
 
+    public readonly record struct UnloadResult(bool Success, string ErrorMessage)
+    {
+        public static readonly UnloadResult Succeeded = new(true, "");
+    }
+
     public LoadResult Load(string requestId, string filePath, string clsidString, IntPtr hostHwnd, int widthPx, int heightPx)
     {
         var totalSw = Stopwatch.StartNew();
@@ -306,11 +311,14 @@ public sealed class ShellPreviewSession : IDisposable
         }
     }
 
-    public void Unload(string requestId = "")
+    public UnloadResult Unload(string requestId = "")
     {
         var threadId = Environment.CurrentManagedThreadId;
         var win32ThreadId = NativeMethods.GetCurrentThreadId();
         HostPerfLog.Write($"[Session.Unload START] req=\"{requestId}\" threadId={threadId} win32ThreadId={win32ThreadId} path='{_currentFilePath}'");
+
+        var hadError = false;
+        string? firstError = null;
 
         try
         {
@@ -327,6 +335,8 @@ public sealed class ShellPreviewSession : IDisposable
                 catch (Exception ex)
                 {
                     sw.Stop();
+                    hadError = true;
+                    firstError = $"HandlerUnload failed: {ex.Message}";
                     HostPerfLog.Write($"[Session.HandlerUnload EXCEPTION] req=\"{requestId}\" elapsedMs={sw.ElapsedMilliseconds} msg='{ex.Message}'");
                 }
                 finally
@@ -353,6 +363,8 @@ public sealed class ShellPreviewSession : IDisposable
                 catch (Exception ex)
                 {
                     swRel.Stop();
+                    hadError = true;
+                    firstError ??= $"FinalReleaseComObject failed: {ex.Message}";
                     HostPerfLog.Write($"[Session.FinalReleaseComObject EXCEPTION] req=\"{requestId}\" elapsedMs={swRel.ElapsedMilliseconds} msg='{ex.Message}'");
                 }
                 finally
@@ -363,8 +375,12 @@ public sealed class ShellPreviewSession : IDisposable
 
             _currentFilePath = "";
             _currentClsid = "";
-            HostPerfLog.Write($"[Session.Unload COMPLETE] req=\"{requestId}\" threadId={threadId}");
+            HostPerfLog.Write($"[Session.Unload COMPLETE] req=\"{requestId}\" threadId={threadId} success={!hadError}");
         }
+
+        return hadError
+            ? new UnloadResult(false, firstError ?? "Preview unload failed.")
+            : UnloadResult.Succeeded;
     }
 
     public void Dispose()

@@ -127,6 +127,7 @@ public sealed class PreviewHostSessionCoordinator
     private readonly TimeSpan _officeLoadTimeout;
     private readonly int _maxAutoRetries;
     private readonly SemaphoreSlim _hostGate = new(1, 1);
+    private readonly List<IPreviewHostInstance> _unconfirmedTerminatingHosts = new();
     private readonly object _attemptLock = new();
     private readonly object _unloadLock = new();
 
@@ -296,14 +297,36 @@ public sealed class PreviewHostSessionCoordinator
             ? $"unload-release-{Interlocked.Increment(ref _unloadRequestSequence)}"
             : requestId;
 
-        if (host is null)
-        {
-            return new PreviewHostUnloadOutcome(PreviewHostUnloadStatus.NoActiveHost, baseReqId, 0, 0, "no-active-host");
-        }
-
         var effectiveSendTimeout = sendTimeout ?? PreviewHostProcessManager.DefaultAuxiliarySendTimeout;
         var effectiveAckTimeout = ackTimeout ?? DefaultUnloadAckTimeout;
         var effectiveHostExitTimeout = hostExitTimeout ?? DefaultHostExitTimeout;
+
+        if (host is null)
+        {
+            var pending = await ConfirmUnconfirmedTerminatingHostsAsync(effectiveHostExitTimeout, cancellationToken).ConfigureAwait(false);
+            if (!pending.AllConfirmed)
+            {
+                return new PreviewHostUnloadOutcome(
+                    PreviewHostUnloadStatus.Failed,
+                    baseReqId,
+                    0,
+                    pending.LastHostPid,
+                    "previous-host-termination-unconfirmed");
+            }
+
+            if (pending.HadTracked)
+            {
+                return new PreviewHostUnloadOutcome(
+                    PreviewHostUnloadStatus.ReleasedByHostTermination,
+                    baseReqId,
+                    0,
+                    pending.LastHostPid,
+                    "previous-host-termination-confirmed");
+            }
+
+            return new PreviewHostUnloadOutcome(PreviewHostUnloadStatus.NoActiveHost, baseReqId, 0, 0, "no-active-host");
+        }
+
         var hostPid = host.HostProcessId;
         var lastReqId = baseReqId;
         var attempts = 0;
@@ -379,6 +402,17 @@ public sealed class PreviewHostSessionCoordinator
 
                     if (waitResult.Kind == UnloadWaitResultKind.AckReceived)
                     {
+                        var pending = await ConfirmUnconfirmedTerminatingHostsAsync(effectiveHostExitTimeout, cancellationToken).ConfigureAwait(false);
+                        if (!pending.AllConfirmed)
+                        {
+                            return new PreviewHostUnloadOutcome(
+                                PreviewHostUnloadStatus.Failed,
+                                effectiveReqId,
+                                attempts,
+                                pending.LastHostPid,
+                                "previous-host-termination-unconfirmed");
+                        }
+
                         PreviewDiagnostics.Info(
                             "PreviewHost",
                             $"[Coordinator] UnloadPreview ack confirmed req=\"{effectiveReqId}\" attempt={attempt} hostPid={hostPid}");
@@ -472,6 +506,18 @@ public sealed class PreviewHostSessionCoordinator
         var exited = await hostToDispose.DisposeAndWaitExitAsync(hostExitTimeout, cancellationToken).ConfigureAwait(false);
         if (exited)
         {
+            await RemoveUnconfirmedTerminatingHostAsync(hostToDispose).ConfigureAwait(false);
+            var pending = await ConfirmUnconfirmedTerminatingHostsAsync(hostExitTimeout, cancellationToken).ConfigureAwait(false);
+            if (!pending.AllConfirmed)
+            {
+                return new PreviewHostUnloadOutcome(
+                    PreviewHostUnloadStatus.Failed,
+                    requestId,
+                    attempts,
+                    pending.LastHostPid,
+                    "previous-host-termination-unconfirmed");
+            }
+
             return new PreviewHostUnloadOutcome(
                 PreviewHostUnloadStatus.ReleasedByHostTermination,
                 requestId,
@@ -480,6 +526,7 @@ public sealed class PreviewHostSessionCoordinator
                 $"released-by-host-termination:{failureReason}");
         }
 
+        await TrackUnconfirmedTerminatingHostAsync(hostToDispose).ConfigureAwait(false);
         PreviewDiagnostics.Error(
             "PreviewHost",
             $"[Coordinator] Host termination could not be confirmed within {hostExitTimeout.TotalMilliseconds:F0}ms req=\"{requestId}\" hostPid={targetHost.HostProcessId} reason=\"{failureReason}\"");
@@ -489,6 +536,90 @@ public sealed class PreviewHostSessionCoordinator
             attempts,
             targetHost.HostProcessId,
             $"host-termination-unconfirmed:{failureReason}");
+    }
+
+    private async Task TrackUnconfirmedTerminatingHostAsync(IPreviewHostInstance host)
+    {
+        await _hostGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            for (var i = 0; i < _unconfirmedTerminatingHosts.Count; i++)
+            {
+                if (ReferenceEquals(_unconfirmedTerminatingHosts[i], host))
+                {
+                    return;
+                }
+            }
+
+            _unconfirmedTerminatingHosts.Add(host);
+        }
+        finally
+        {
+            _hostGate.Release();
+        }
+    }
+
+    private async Task RemoveUnconfirmedTerminatingHostAsync(IPreviewHostInstance host)
+    {
+        await _hostGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            for (var i = _unconfirmedTerminatingHosts.Count - 1; i >= 0; i--)
+            {
+                if (ReferenceEquals(_unconfirmedTerminatingHosts[i], host))
+                {
+                    _unconfirmedTerminatingHosts.RemoveAt(i);
+                }
+            }
+        }
+        finally
+        {
+            _hostGate.Release();
+        }
+    }
+
+    private async Task<(bool HadTracked, bool AllConfirmed, int LastHostPid)> ConfirmUnconfirmedTerminatingHostsAsync(
+        TimeSpan hostExitTimeout,
+        CancellationToken cancellationToken)
+    {
+        IPreviewHostInstance[] snapshot;
+        await _hostGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_unconfirmedTerminatingHosts.Count == 0)
+            {
+                return (false, true, 0);
+            }
+
+            snapshot = _unconfirmedTerminatingHosts.ToArray();
+        }
+        finally
+        {
+            _hostGate.Release();
+        }
+
+        var allConfirmed = true;
+        var lastConfirmedPid = 0;
+        var lastFailedPid = 0;
+        foreach (var trackedHost in snapshot)
+        {
+            var exited = await trackedHost.DisposeAndWaitExitAsync(hostExitTimeout, cancellationToken).ConfigureAwait(false);
+            if (exited)
+            {
+                lastConfirmedPid = trackedHost.HostProcessId;
+                await RemoveUnconfirmedTerminatingHostAsync(trackedHost).ConfigureAwait(false);
+            }
+            else
+            {
+                allConfirmed = false;
+                lastFailedPid = trackedHost.HostProcessId;
+                PreviewDiagnostics.Error(
+                    "PreviewHost",
+                    $"[Coordinator] Previously unconfirmed host still has not exited hostPid={trackedHost.HostProcessId}");
+            }
+        }
+
+        return (true, allConfirmed, allConfirmed ? lastConfirmedPid : lastFailedPid);
     }
 
     public async Task<PreviewHostLoadOutcome> ExecuteLoadAsync(
@@ -774,10 +905,13 @@ public sealed class PreviewHostSessionCoordinator
         CancelActiveAttempt("coordinator-dispose");
 
         IPreviewHostInstance? hostToDispose = null;
+        IPreviewHostInstance[] unconfirmedHosts;
         await _hostGate.WaitAsync().ConfigureAwait(false);
         try
         {
             hostToDispose = DetachCurrentHostLocked("coordinator-dispose");
+            unconfirmedHosts = _unconfirmedTerminatingHosts.ToArray();
+            _unconfirmedTerminatingHosts.Clear();
         }
         finally
         {
@@ -793,6 +927,18 @@ public sealed class PreviewHostSessionCoordinator
             catch (Exception ex)
             {
                 PreviewDiagnostics.Error("PreviewHost", $"[Coordinator] DisposeAsync exception: {ex.Message}");
+            }
+        }
+
+        foreach (var unconfirmed in unconfirmedHosts)
+        {
+            try
+            {
+                await unconfirmed.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                PreviewDiagnostics.Error("PreviewHost", $"[Coordinator] DisposeAsync unconfirmed host exception: {ex.Message}");
             }
         }
     }
@@ -1166,6 +1312,18 @@ public sealed class PreviewHostSessionCoordinator
             return;
         }
 
+        if (!evt.Success)
+        {
+            var reason = string.IsNullOrWhiteSpace(evt.ErrorMessage)
+                ? "preview-unload-handler-failed"
+                : $"preview-unload-handler-failed:{evt.ErrorMessage}";
+            PreviewDiagnostics.Error(
+                "PreviewHost",
+                $"[Coordinator] PreviewUnloaded reported failure req=\"{evt.RequestId}\" hostPid={senderHost.HostProcessId} msg=\"{evt.ErrorMessage}\"");
+            active.TryComplete(UnloadWaitResult.UnloadFailed(reason));
+            return;
+        }
+
         active.TryComplete(UnloadWaitResult.AckReceived);
     }
 
@@ -1234,6 +1392,7 @@ public sealed class PreviewHostSessionCoordinator
     {
         AckReceived,
         AckTimeout,
+        UnloadFailed,
         HostDisconnected,
         Superseded
     }
@@ -1242,6 +1401,7 @@ public sealed class PreviewHostSessionCoordinator
     {
         public static readonly UnloadWaitResult AckReceived = new(UnloadWaitResultKind.AckReceived, "preview-unloaded-ack");
         public static readonly UnloadWaitResult AckTimeout = new(UnloadWaitResultKind.AckTimeout, "unload-ack-timeout");
+        public static UnloadWaitResult UnloadFailed(string reason) => new(UnloadWaitResultKind.UnloadFailed, reason);
         public static UnloadWaitResult HostDisconnected(string reason) => new(UnloadWaitResultKind.HostDisconnected, reason);
         public static UnloadWaitResult Superseded(string reason) => new(UnloadWaitResultKind.Superseded, reason);
     }

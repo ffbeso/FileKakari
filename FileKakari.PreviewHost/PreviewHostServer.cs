@@ -27,7 +27,7 @@ public sealed class PreviewHostServer : IDisposable
     private readonly CancellationTokenSource _cts = new();
     private int _disposeState;
 
-    private readonly ConcurrentQueue<Action> _staActionQueue = new();
+    private readonly ConcurrentQueue<(Action Action, string RequestId)> _staActionQueue = new();
     private readonly ShellPreviewSession _previewSession = new();
     private uint _staThreadId;
     private int _shutdownState = 0; // 0: Running, 1: ShutdownRequested, 2: ShutdownCompleted
@@ -62,28 +62,32 @@ public sealed class PreviewHostServer : IDisposable
 
     public void ProcessPendingStaActions()
     {
-        while (_staActionQueue.TryDequeue(out var action))
+        while (_staActionQueue.TryDequeue(out var item))
         {
             try
             {
                 using var dpiContext = new WindowDpiContext(_hostHwnd);
-                action();
+                item.Action();
             }
             catch (Exception ex)
             {
-                _ = SendMessageAsync(new ProcessErrorEventMessage { ErrorMessage = $"STA action error: {ex.Message}" });
+                _ = SendMessageAsync(new ProcessErrorEventMessage
+                {
+                    RequestId = item.RequestId,
+                    ErrorMessage = $"STA action error: {ex.Message}"
+                });
             }
         }
     }
 
-    private void EnqueueStaAction(Action action)
+    private void EnqueueStaAction(Action action, string requestId = "")
     {
         if (Volatile.Read(ref _shutdownState) != 0)
         {
             return;
         }
 
-        _staActionQueue.Enqueue(action);
+        _staActionQueue.Enqueue((action, requestId));
         if (_staThreadId != 0)
         {
             if (!NativeMethods.PostThreadMessage(_staThreadId, NativeMethods.WM_APP, IntPtr.Zero, IntPtr.Zero))
@@ -101,7 +105,7 @@ public sealed class PreviewHostServer : IDisposable
             return;
         }
 
-        _staActionQueue.Enqueue(() =>
+        _staActionQueue.Enqueue((() =>
         {
             try
             {
@@ -118,7 +122,7 @@ public sealed class PreviewHostServer : IDisposable
                 _cts.Cancel();
                 OnShutdownRequested?.Invoke();
             }
-        });
+        }, ""));
 
         if (_staThreadId != 0)
         {
@@ -219,12 +223,13 @@ public sealed class PreviewHostServer : IDisposable
 
     private void ProcessCommand(string json)
     {
+        var requestId = "";
         try
         {
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
             var type = root.GetProperty("type").GetString();
-            var requestId = root.TryGetProperty("requestId", out var reqEl) ? reqEl.GetString() ?? "" : "";
+            requestId = root.TryGetProperty("requestId", out var reqEl) ? reqEl.GetString() ?? "" : "";
 
             switch (type)
             {
@@ -236,18 +241,19 @@ public sealed class PreviewHostServer : IDisposable
                     var dpiX = root.TryGetProperty("dpiX", out var dx) ? dx.GetDouble() : 1.0;
                     var dpiY = root.TryGetProperty("dpiY", out var dy) ? dy.GetDouble() : 1.0;
 
+                    var attachReqId = requestId;
                     EnqueueStaAction(() =>
                     {
                         AttachToParent(parentHwnd, wPx, hPx, dpiX, dpiY);
                         _ = SendMessageAsync(new AttachedEventMessage
                         {
-                            RequestId = requestId,
+                            RequestId = attachReqId,
                             ChildHwnd = _hostHwnd.ToInt64(),
                             ParentHwnd = parentHwnd.ToInt64(),
                             PaneId = paneId
                         });
 
-                    });
+                    }, attachReqId);
                     break;
 
                 case "Resize":
@@ -257,6 +263,7 @@ public sealed class PreviewHostServer : IDisposable
                     var resDpiX = root.TryGetProperty("dpiX", out var rdx) ? rdx.GetDouble() : 1.0;
                     var resDpiY = root.TryGetProperty("dpiY", out var rdy) ? rdy.GetDouble() : 1.0;
 
+                    var resizeReqId = requestId;
                     EnqueueStaAction(() =>
                     {
                         ResizeHost(newWPx, newHPx, resDpiX, resDpiY);
@@ -264,16 +271,17 @@ public sealed class PreviewHostServer : IDisposable
                         _previewSession.Resize(clientWidthPx, clientHeightPx);
                         _ = SendMessageAsync(new ResizedEventMessage
                         {
-                            RequestId = requestId,
+                            RequestId = resizeReqId,
                             PaneId = resPaneId,
                             WidthPx = newWPx,
                             HeightPx = newHPx
                         });
-                    });
+                    }, resizeReqId);
                     break;
 
                 case "RefreshExcelLayout":
-                    EnqueueStaAction(() => RefreshExcelLayout(requestId));
+                    var refreshReqId = requestId;
+                    EnqueueStaAction(() => RefreshExcelLayout(refreshReqId), refreshReqId);
                     break;
 
                 case "LoadPreview":
@@ -355,7 +363,7 @@ public sealed class PreviewHostServer : IDisposable
                                 ElapsedMs = res.ElapsedMs
                             });
                         }
-                    });
+                    }, captureReqId);
                     break;
 
                 case "UnloadPreview":
@@ -380,11 +388,12 @@ public sealed class PreviewHostServer : IDisposable
                             Success = unloadResult.Success,
                             ErrorMessage = unloadResult.ErrorMessage
                         });
-                    });
+                    }, unloadReqId);
                     break;
 
                 case "Show":
                     var showPaneId = root.GetProperty("paneId").GetString() ?? "";
+                    var showReqId = requestId;
                     EnqueueStaAction(() =>
                     {
                         if (Volatile.Read(ref _shutdownState) != 0)
@@ -393,12 +402,13 @@ public sealed class PreviewHostServer : IDisposable
                         }
 
                         ShowHost(true);
-                        _ = SendMessageAsync(new ShownEventMessage { RequestId = requestId, PaneId = showPaneId });
-                    });
+                        _ = SendMessageAsync(new ShownEventMessage { RequestId = showReqId, PaneId = showPaneId });
+                    }, showReqId);
                     break;
 
                 case "Hide":
                     var hidePaneId = root.GetProperty("paneId").GetString() ?? "";
+                    var hideReqId = requestId;
                     EnqueueStaAction(() =>
                     {
                         if (Volatile.Read(ref _shutdownState) != 0)
@@ -407,8 +417,8 @@ public sealed class PreviewHostServer : IDisposable
                         }
 
                         ShowHost(false);
-                        _ = SendMessageAsync(new HiddenEventMessage { RequestId = requestId, PaneId = hidePaneId });
-                    });
+                        _ = SendMessageAsync(new HiddenEventMessage { RequestId = hideReqId, PaneId = hidePaneId });
+                    }, hideReqId);
                     break;
 
                 case "SetFocus":
@@ -427,7 +437,11 @@ public sealed class PreviewHostServer : IDisposable
         }
         catch (Exception ex)
         {
-            _ = SendMessageAsync(new ProcessErrorEventMessage { ErrorMessage = ex.Message });
+            _ = SendMessageAsync(new ProcessErrorEventMessage
+            {
+                RequestId = requestId,
+                ErrorMessage = ex.Message
+            });
         }
     }
 

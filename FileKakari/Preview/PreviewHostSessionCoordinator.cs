@@ -15,6 +15,7 @@ public interface IPreviewHostInstance
     event Action<PreviewLoadedEvent>? PreviewLoaded;
     event Action<PreviewFailedEvent>? PreviewFailed;
     event Action<PreviewUnloadedEvent>? PreviewUnloaded { add { } remove { } }
+    event Action<ProcessErrorEvent>? ProcessError { add { } remove { } }
     event Action<string>? Disconnected;
 
     Task<bool> EnsureAttachedAsync(string requestId, TimeSpan timeout, CancellationToken cancellationToken);
@@ -134,6 +135,7 @@ public sealed class PreviewHostSessionCoordinator
     private IPreviewHostInstance? _currentHost;
     private HostEventSubscription? _currentSubscription;
     private PendingAttempt? _activeAttempt;
+    private PendingAttach? _activeAttach;
     private PendingUnload? _activeUnload;
     private long _operationSequence;
     private long _unloadRequestSequence;
@@ -169,11 +171,16 @@ public sealed class PreviewHostSessionCoordinator
     public void CancelActiveAttempt(string reason)
     {
         PendingAttempt? attempt;
+        PendingAttach? attach;
         lock (_attemptLock)
         {
             attempt = _activeAttempt;
             _activeAttempt = null;
+            attach = _activeAttach;
+            _activeAttach = null;
         }
+
+        attach?.TryCancel(reason);
 
         if (attempt is not null)
         {
@@ -679,24 +686,64 @@ public sealed class PreviewHostSessionCoordinator
 
             lastHostPid = host.HostProcessId;
 
-            // 2. Ensure attached (enforce _attachTimeout even if host implementation hangs)
+            // 2. Ensure attached (enforce _attachTimeout and fail early on matching host/request ProcessError)
             bool isAttached;
-            try
+            string? attachFailureReason = null;
+            using (var pendingAttach = new PendingAttach(host, effectiveRequestId, cancellationToken))
             {
-                var attachTask = host.EnsureAttachedAsync(effectiveRequestId, _attachTimeout, cancellationToken);
+                SetActiveAttach(pendingAttach);
                 try
                 {
-                    isAttached = await attachTask.WaitAsync(_attachTimeout, cancellationToken).ConfigureAwait(false);
+                    var attachTask = host.EnsureAttachedAsync(effectiveRequestId, _attachTimeout, pendingAttach.AttachCancellationToken);
+                    try
+                    {
+                        var firstCompleted = await Task.WhenAny(attachTask, pendingAttach.ErrorTask)
+                            .WaitAsync(_attachTimeout, cancellationToken)
+                            .ConfigureAwait(false);
+                        if (ReferenceEquals(firstCompleted, pendingAttach.ErrorTask))
+                        {
+                            ObserveFaultedTask(attachTask);
+                            isAttached = false;
+                            attachFailureReason = await pendingAttach.ErrorTask.ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            try
+                            {
+                                isAttached = await attachTask.ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException) when (pendingAttach.ErrorTask.IsCompletedSuccessfully)
+                            {
+                                isAttached = false;
+                                attachFailureReason = await pendingAttach.ErrorTask.ConfigureAwait(false);
+                            }
+
+                            if (!isAttached && pendingAttach.ErrorTask.IsCompletedSuccessfully)
+                            {
+                                attachFailureReason = await pendingAttach.ErrorTask.ConfigureAwait(false);
+                            }
+                        }
+                    }
+                    catch (TimeoutException)
+                    {
+                        ObserveFaultedTask(attachTask);
+                        isAttached = false;
+                        attachFailureReason = "attach-timeout";
+                    }
                 }
-                catch (TimeoutException)
+                catch (OperationCanceledException)
                 {
-                    ObserveFaultedTask(attachTask);
-                    isAttached = false;
+                    return BuildCancelledOutcome(request, effectiveRequestId, attempt, recoveryCount, totalSw.ElapsedMilliseconds, lastHostPid, pendingAttach.CancelReason ?? "cancelled-during-attach");
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                return BuildCancelledOutcome(request, effectiveRequestId, attempt, recoveryCount, totalSw.ElapsedMilliseconds, lastHostPid, "cancelled-during-attach");
+                finally
+                {
+                    ClearActiveAttach(pendingAttach);
+                }
+
+                if (pendingAttach.IsCancelled)
+                {
+                    return BuildCancelledOutcome(request, effectiveRequestId, attempt, recoveryCount, totalSw.ElapsedMilliseconds, lastHostPid, pendingAttach.CancelReason ?? "cancelled-during-attach");
+                }
             }
 
             if (_disposed || cancellationToken.IsCancellationRequested || !request.IsStillValid())
@@ -706,7 +753,7 @@ public sealed class PreviewHostSessionCoordinator
 
             if (!isAttached)
             {
-                lastReason = host.IsConnected ? "attach-timeout" : "host-disconnected-during-attach";
+                lastReason = attachFailureReason ?? (host.IsConnected ? "attach-timeout" : "host-disconnected-during-attach");
                 PreviewDiagnostics.Error(
                     "PreviewHost",
                     $"[Coordinator] Attach failed baseReq=\"{request.BaseRequestId}\" req=\"{effectiveRequestId}\" gen={request.Generation} attempt={attempt} hostPid={lastHostPid} elapsedMs={attemptSw.ElapsedMilliseconds} reason=\"{lastReason}\"");
@@ -1077,14 +1124,16 @@ public sealed class PreviewHostSessionCoordinator
         Action<PreviewLoadedEvent> onLoaded = evt => HandleHostPreviewLoaded(host, evt);
         Action<PreviewFailedEvent> onFailed = evt => HandleHostPreviewFailed(host, evt);
         Action<PreviewUnloadedEvent> onUnloaded = evt => HandleHostPreviewUnloaded(host, evt);
+        Action<ProcessErrorEvent> onProcessError = evt => HandleHostProcessError(host, evt);
         Action<string> onDisconnected = reason => HandleHostDisconnected(host, reason);
 
         host.PreviewLoaded += onLoaded;
         host.PreviewFailed += onFailed;
         host.PreviewUnloaded += onUnloaded;
+        host.ProcessError += onProcessError;
         host.Disconnected += onDisconnected;
 
-        _currentSubscription = new HostEventSubscription(host, onLoaded, onFailed, onUnloaded, onDisconnected);
+        _currentSubscription = new HostEventSubscription(host, onLoaded, onFailed, onUnloaded, onProcessError, onDisconnected);
         Volatile.Write(ref _currentHost, host);
     }
 
@@ -1102,6 +1151,65 @@ public sealed class PreviewHostSessionCoordinator
         }
 
         return host;
+    }
+
+    private void SetActiveAttach(PendingAttach pending)
+    {
+        PendingAttach? previous;
+        lock (_attemptLock)
+        {
+            previous = _activeAttach;
+            _activeAttach = pending;
+        }
+
+        previous?.TryCancel("replaced-by-newer-attach");
+    }
+
+    private void ClearActiveAttach(PendingAttach pending)
+    {
+        lock (_attemptLock)
+        {
+            if (ReferenceEquals(_activeAttach, pending))
+            {
+                _activeAttach = null;
+            }
+        }
+    }
+
+    private void HandleHostProcessError(IPreviewHostInstance senderHost, ProcessErrorEvent evt)
+    {
+        if (string.IsNullOrEmpty(evt.RequestId))
+        {
+            PreviewDiagnostics.Info(
+                "PreviewHost",
+                $"[Coordinator] ProcessError without requestId ignored senderHostPid={senderHost.HostProcessId} msg=\"{evt.ErrorMessage}\"");
+            return;
+        }
+
+        PendingAttach? activeAttach;
+        lock (_attemptLock)
+        {
+            activeAttach = _activeAttach;
+        }
+
+        if (activeAttach is null
+            || !ReferenceEquals(activeAttach.Host, senderHost)
+            || !ReferenceEquals(Volatile.Read(ref _currentHost), senderHost)
+            || !string.Equals(evt.RequestId, activeAttach.RequestId, StringComparison.Ordinal))
+        {
+            PreviewDiagnostics.Info(
+                "PreviewHost",
+                $"[Coordinator] Unrelated ProcessError ignored req=\"{evt.RequestId}\" activeAttachReq=\"{activeAttach?.RequestId ?? "none"}\" senderHostPid={senderHost.HostProcessId} currentHostPid={Volatile.Read(ref _currentHost)?.HostProcessId ?? 0} msg=\"{evt.ErrorMessage}\"");
+            return;
+        }
+
+        var reason = string.IsNullOrWhiteSpace(evt.ErrorMessage)
+            ? "attach-process-error"
+            : $"attach-process-error:{evt.ErrorMessage}";
+        PreviewDiagnostics.Error(
+            "PreviewHost",
+            $"[Coordinator] Attach ProcessError matched req=\"{evt.RequestId}\" hostPid={senderHost.HostProcessId} msg=\"{evt.ErrorMessage}\"");
+        activeAttach.TryFail(reason);
     }
 
     private void SetActiveAttempt(PendingAttempt pending)
@@ -1369,6 +1477,7 @@ public sealed class PreviewHostSessionCoordinator
         private readonly Action<PreviewLoadedEvent> _onLoaded;
         private readonly Action<PreviewFailedEvent> _onFailed;
         private readonly Action<PreviewUnloadedEvent> _onUnloaded;
+        private readonly Action<ProcessErrorEvent> _onProcessError;
         private readonly Action<string> _onDisconnected;
 
         public HostEventSubscription(
@@ -1376,12 +1485,14 @@ public sealed class PreviewHostSessionCoordinator
             Action<PreviewLoadedEvent> onLoaded,
             Action<PreviewFailedEvent> onFailed,
             Action<PreviewUnloadedEvent> onUnloaded,
+            Action<ProcessErrorEvent> onProcessError,
             Action<string> onDisconnected)
         {
             Host = host;
             _onLoaded = onLoaded;
             _onFailed = onFailed;
             _onUnloaded = onUnloaded;
+            _onProcessError = onProcessError;
             _onDisconnected = onDisconnected;
         }
 
@@ -1390,7 +1501,97 @@ public sealed class PreviewHostSessionCoordinator
             Host.PreviewLoaded -= _onLoaded;
             Host.PreviewFailed -= _onFailed;
             Host.PreviewUnloaded -= _onUnloaded;
+            Host.ProcessError -= _onProcessError;
             Host.Disconnected -= _onDisconnected;
+        }
+    }
+
+    private sealed class PendingAttach : IDisposable
+    {
+        private readonly TaskCompletionSource<string> _errorTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly CancellationTokenSource _attachCts;
+        private readonly object _ctsLock = new();
+        private int _state; // 0 = active, 1 = failed, 2 = cancelled
+        private bool _disposed;
+
+        public PendingAttach(IPreviewHostInstance host, string requestId, CancellationToken callerToken)
+        {
+            Host = host;
+            RequestId = requestId;
+            _attachCts = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
+        }
+
+        public IPreviewHostInstance Host { get; }
+        public string RequestId { get; }
+        public Task<string> ErrorTask => _errorTcs.Task;
+        public CancellationToken AttachCancellationToken => _attachCts.Token;
+        public bool IsCancelled => Volatile.Read(ref _state) == 2;
+        public string? CancelReason { get; private set; }
+
+        public bool TryFail(string reason)
+        {
+            if (Interlocked.CompareExchange(ref _state, 1, 0) != 0)
+            {
+                return false;
+            }
+
+            try
+            {
+                CancelToken();
+            }
+            finally
+            {
+                _errorTcs.TrySetResult(reason);
+            }
+
+            return true;
+        }
+
+        public bool TryCancel(string reason)
+        {
+            if (Interlocked.CompareExchange(ref _state, 2, 0) != 0)
+            {
+                return false;
+            }
+
+            CancelReason = reason;
+            try
+            {
+                CancelToken();
+            }
+            finally
+            {
+                _errorTcs.TrySetCanceled();
+            }
+
+            return true;
+        }
+
+        private void CancelToken()
+        {
+            lock (_ctsLock)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                try { _attachCts.Cancel(); } catch (ObjectDisposedException) { }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_ctsLock)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                _attachCts.Dispose();
+            }
         }
     }
 

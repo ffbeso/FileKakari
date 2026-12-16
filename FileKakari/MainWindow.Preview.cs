@@ -1615,6 +1615,7 @@ public partial class MainWindow
             _manager.OnPreviewLoaded += HandlePreviewLoaded;
             _manager.OnPreviewFailed += HandlePreviewFailed;
             _manager.OnPreviewUnloaded += HandlePreviewUnloaded;
+            _manager.OnProcessError += HandleProcessError;
             _manager.OnDisconnected += HandleDisconnected;
         }
 
@@ -1625,11 +1626,13 @@ public partial class MainWindow
         public event Action<PreviewLoadedEvent>? PreviewLoaded;
         public event Action<PreviewFailedEvent>? PreviewFailed;
         public event Action<PreviewUnloadedEvent>? PreviewUnloaded;
+        public event Action<ProcessErrorEvent>? ProcessError;
         public event Action<string>? Disconnected;
 
         private void HandlePreviewLoaded(PreviewLoadedEvent evt) => PreviewLoaded?.Invoke(evt);
         private void HandlePreviewFailed(PreviewFailedEvent evt) => PreviewFailed?.Invoke(evt);
         private void HandlePreviewUnloaded(PreviewUnloadedEvent evt) => PreviewUnloaded?.Invoke(evt);
+        private void HandleProcessError(ProcessErrorEvent evt) => ProcessError?.Invoke(evt);
         private void HandleDisconnected(string reason) => Disconnected?.Invoke(reason);
 
         public async Task<bool> EnsureAttachedAsync(string requestId, TimeSpan timeout, CancellationToken cancellationToken)
@@ -1727,6 +1730,7 @@ public partial class MainWindow
             _manager.OnPreviewLoaded -= HandlePreviewLoaded;
             _manager.OnPreviewFailed -= HandlePreviewFailed;
             _manager.OnPreviewUnloaded -= HandlePreviewUnloaded;
+            _manager.OnProcessError -= HandleProcessError;
             _manager.OnDisconnected -= HandleDisconnected;
 
             try

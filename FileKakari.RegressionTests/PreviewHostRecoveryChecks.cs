@@ -31,6 +31,10 @@ internal static class PreviewHostRecoveryChecks
         await checkAsync("preview-host-process-manager-send-lock-timeout", VerifyProcessManagerSendLockTimeoutAsync);
         await checkAsync("preview-host-cancel-active-attempt-cancels-pending-send", VerifyCancelActiveAttemptCancelsPendingSendOnRealPipeAsync);
         await checkAsync("preview-host-cancel-dispose-race-repeated", VerifyCancelDisposeRaceRepeatedAsync);
+        await checkAsync("preview-host-attach-process-error-early-recovery", VerifyAttachProcessErrorEarlyRecoveryAsync);
+        await checkAsync("preview-host-attach-unrelated-process-error-no-restart", VerifyAttachUnrelatedProcessErrorDoesNotRestartAsync);
+        await checkAsync("preview-host-attach-process-error-respects-retry-limit", VerifyAttachProcessErrorRespectsRetryLimitAsync);
+        await checkAsync("preview-host-server-attach-error-includes-request-id", VerifyPreviewHostServerAttachErrorCarriesRequestIdAsync);
     }
 
     private static async Task VerifyLoadTimeoutRecoveryAsync()
@@ -66,7 +70,7 @@ internal static class PreviewHostRecoveryChecks
         Require(factory.CreatedHosts[0].Disposed, "Timed-out first host was not disposed.");
         Require(factory.CreatedHosts[0].TotalEventSubscriberCount == 0, "Old host still retained event subscribers.");
         Require(!factory.CreatedHosts[1].Disposed, "Healthy recovered host was unexpectedly disposed.");
-        Require(factory.CreatedHosts[1].TotalEventSubscriberCount == 3, "Recovered host should have exactly 3 coordinator event subscriptions.");
+        Require(factory.CreatedHosts[1].TotalEventSubscriberCount == 4, "Recovered host should have exactly 4 coordinator event subscriptions.");
         Require(outcome.HostProcessId == factory.CreatedHosts[1].HostProcessId, "Outcome did not report recovered host PID.");
 
         await coordinator.DisposeAsync();
@@ -249,7 +253,7 @@ internal static class PreviewHostRecoveryChecks
         Require(nextOutcome.Status == PreviewHostLoadStatus.Loaded, $"Next normal selection failed: {nextOutcome.Status} ({nextOutcome.Reason}).");
         Require(nextOutcome.Attempts == 1 && nextOutcome.RecoveryCount == 0, $"Next selection unexpectedly retried: attempts={nextOutcome.Attempts} recoveries={nextOutcome.RecoveryCount}.");
         Require(factory.CreatedHosts.Count == 3, $"Expected 3 total hosts, got {factory.CreatedHosts.Count}.");
-        Require(factory.CreatedHosts[2].TotalEventSubscriberCount == 3, "Active host subscription count drifted.");
+        Require(factory.CreatedHosts[2].TotalEventSubscriberCount == 4, "Active host subscription count drifted.");
 
         // Reuse healthy host for another normal selection without restarting
         var reuseOutcome = await coordinator.ExecuteLoadAsync(
@@ -1177,6 +1181,229 @@ internal static class PreviewHostRecoveryChecks
         }
     }
 
+    private static async Task VerifyAttachProcessErrorEarlyRecoveryAsync()
+    {
+        var factory = new FakePreviewHostFactory();
+        // Host 1: hangs in EnsureAttachedAsync, emits matching ProcessError after 25ms.
+        factory.EnqueueHost(host =>
+        {
+            host.CustomEnsureAttachedAsync = async (reqId, timeout, ct) =>
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(25);
+                    host.EmitProcessError(reqId, "STA action error: Preview window creation failed.");
+                });
+                await Task.Delay(Timeout.Infinite, ct);
+                return false;
+            };
+        });
+        // Host 2: attaches and loads cleanly.
+        factory.EnqueueHost(host => host.AttachResult = true);
+
+        var attachTimeout = TimeSpan.FromMilliseconds(2000);
+        var coordinator = new PreviewHostSessionCoordinator(
+            factory,
+            attachTimeout: attachTimeout,
+            defaultLoadTimeout: TimeSpan.FromSeconds(2),
+            officeLoadTimeout: TimeSpan.FromSeconds(2),
+            maxAutoRetries: 1);
+
+        var sw = Stopwatch.StartNew();
+        var outcome = await coordinator.ExecuteLoadAsync(CreateRequest("req-attach-procerr", 1, @"C:\test\doc.pdf", () => true), CancellationToken.None);
+        sw.Stop();
+
+        Console.WriteLine($"[AttachEarlyRecovery] attachTimeoutMs={attachTimeout.TotalMilliseconds:F0} recoveredMs={sw.ElapsedMilliseconds} status={outcome.Status} attempts={outcome.Attempts} recoveries={outcome.RecoveryCount}");
+        Require(outcome.Status == PreviewHostLoadStatus.Loaded, $"Expected Loaded after early attach recovery, got {outcome.Status} ({outcome.Reason}).");
+        Require(outcome.Attempts == 2 && outcome.RecoveryCount == 1, $"Expected attempts=2 recoveries=1, got attempts={outcome.Attempts} recoveries={outcome.RecoveryCount}.");
+        Require(sw.ElapsedMilliseconds < 800,
+            $"Attach ProcessError did not trigger early recovery (waited {sw.ElapsedMilliseconds}ms vs {attachTimeout.TotalMilliseconds:F0}ms timeout).");
+        Require(factory.CreatedHosts.Count == 2 && factory.CreatedHosts[0].Disposed && factory.CreatedHosts[0].TotalEventSubscriberCount == 0,
+            "Failed host was not disposed/unsubscribed cleanly after early attach recovery.");
+        await coordinator.DisposeAsync();
+    }
+
+    private static async Task VerifyAttachUnrelatedProcessErrorDoesNotRestartAsync()
+    {
+        // Case A & B: Wrong RequestId and empty RequestId during Attach wait MUST be ignored (0 restarts).
+        var factory = new FakePreviewHostFactory();
+        factory.EnqueueHost(host =>
+        {
+            host.CustomEnsureAttachedAsync = async (reqId, _, ct) =>
+            {
+                // Emit unrelated requestId and empty requestId ProcessError while waiting for Attach.
+                host.EmitProcessError("unrelated-other-req", "STA action error: unrelated");
+                host.EmitProcessError("", "STA action error: background no-request-id");
+                await Task.Delay(40, ct);
+                return true;
+            };
+        });
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            factory,
+            attachTimeout: TimeSpan.FromSeconds(2),
+            defaultLoadTimeout: TimeSpan.FromSeconds(2),
+            officeLoadTimeout: TimeSpan.FromSeconds(2),
+            maxAutoRetries: 1);
+
+        var outcomeA = await coordinator.ExecuteLoadAsync(CreateRequest("req-attach-ignore-1", 1, @"C:\test\a.pdf", () => true), CancellationToken.None);
+        Require(outcomeA.Status == PreviewHostLoadStatus.Loaded && outcomeA.Attempts == 1 && outcomeA.RecoveryCount == 0 && factory.CreatedHosts.Count == 1,
+            $"Unrelated/empty ProcessError during Attach unexpectedly restarted host: status={outcomeA.Status} attempts={outcomeA.Attempts} hosts={factory.CreatedHosts.Count}");
+
+        // Case D: ProcessError after Attach succeeded (while idle / during Load) MUST NOT restart host.
+        var activeHost = factory.CreatedHosts[0];
+        activeHost.CustomEnsureAttachedAsync = null;
+        activeHost.AttachResult = true;
+        activeHost.LoadBehavior = (reqId, path, h) =>
+        {
+            _ = Task.Run(async () =>
+            {
+                h.EmitProcessError(reqId, "non-attach process error during load");
+                await Task.Delay(25);
+                h.EmitLoaded(reqId, path);
+            });
+            return LoadBehaviorResult.Sent;
+        };
+        var outcomeD = await coordinator.ExecuteLoadAsync(CreateRequest("req-post-attach-err", 2, @"C:\test\b.pdf", () => true), CancellationToken.None);
+        Require(outcomeD.Status == PreviewHostLoadStatus.Loaded && outcomeD.Attempts == 1 && outcomeD.RecoveryCount == 0 && factory.CreatedHosts.Count == 1,
+            $"ProcessError after Attach unexpectedly restarted host: status={outcomeD.Status} hosts={factory.CreatedHosts.Count}");
+        await coordinator.DisposeAsync();
+
+        // Case C: Stale/previous host emitting ProcessError with the NEW host's RequestId MUST NOT restart the new host.
+        var staleFactory = new FakePreviewHostFactory();
+        FakePreviewHostInstance? host1Ref = null;
+        staleFactory.EnqueueHost(host =>
+        {
+            host1Ref = host;
+            host.CustomEnsureAttachedAsync = async (reqId, timeout, ct) =>
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(15);
+                    host.EmitProcessError(reqId, "host1 attach failed");
+                });
+                await Task.Delay(Timeout.Infinite, ct);
+                return false;
+            };
+        });
+        staleFactory.EnqueueHost(host =>
+        {
+            host.CustomEnsureAttachedAsync = async (reqId, _, ct) =>
+            {
+                // While Host 2 is attaching for reqId ("req-stale-host-r1"), OLD Host 1 emits a matching RequestId error!
+                host1Ref!.EmitProcessError(reqId, "stale host1 late error with host2 requestId");
+                await Task.Delay(40, ct);
+                return true;
+            };
+        });
+
+        var staleCoordinator = new PreviewHostSessionCoordinator(
+            staleFactory,
+            attachTimeout: TimeSpan.FromSeconds(2),
+            defaultLoadTimeout: TimeSpan.FromSeconds(2),
+            officeLoadTimeout: TimeSpan.FromSeconds(2),
+            maxAutoRetries: 1);
+
+        var outcomeC = await staleCoordinator.ExecuteLoadAsync(CreateRequest("req-stale-host", 1, @"C:\test\c.pdf", () => true), CancellationToken.None);
+        Require(outcomeC.Status == PreviewHostLoadStatus.Loaded && outcomeC.Attempts == 2 && outcomeC.RecoveryCount == 1 && staleFactory.CreatedHosts.Count == 2,
+            $"Stale host ProcessError affected replacement host: status={outcomeC.Status} attempts={outcomeC.Attempts} hosts={staleFactory.CreatedHosts.Count}");
+        await staleCoordinator.DisposeAsync();
+    }
+
+    private static async Task VerifyAttachProcessErrorRespectsRetryLimitAsync()
+    {
+        var factory = new FakePreviewHostFactory();
+        // Both Host 1 and Host 2 fail Attach via matching ProcessError -> must stop at maxAutoRetries=1 without waiting 2000ms.
+        for (var i = 0; i < 2; i++)
+        {
+            factory.EnqueueHost(host =>
+            {
+                host.CustomEnsureAttachedAsync = async (reqId, timeout, ct) =>
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        await Task.Delay(15);
+                        host.EmitProcessError(reqId, "STA action error: Preview SetWindowPos failed.");
+                    });
+                    await Task.Delay(Timeout.Infinite, ct);
+                    return false;
+                };
+            });
+        }
+        // Host 3: healthy host for subsequent selection recovery.
+        factory.EnqueueHost(host => host.AttachResult = true);
+
+        var coordinator = new PreviewHostSessionCoordinator(
+            factory,
+            attachTimeout: TimeSpan.FromMilliseconds(2000),
+            defaultLoadTimeout: TimeSpan.FromSeconds(2),
+            officeLoadTimeout: TimeSpan.FromSeconds(2),
+            maxAutoRetries: 1);
+
+        var sw = Stopwatch.StartNew();
+        var failed = await coordinator.ExecuteLoadAsync(CreateRequest("req-attach-limit", 1, @"C:\test\limit.pdf", () => true), CancellationToken.None);
+        sw.Stop();
+
+        Require(failed.Status == PreviewHostLoadStatus.FailedHost && failed.Attempts == 2 && failed.RecoveryCount == 1 && factory.CreatedHosts.Count == 2,
+            $"Retry limit not respected on repeated Attach ProcessError: status={failed.Status} attempts={failed.Attempts} recoveries={failed.RecoveryCount} hosts={factory.CreatedHosts.Count}");
+        Require(failed.Reason.StartsWith("attach-process-error:", StringComparison.Ordinal),
+            $"Expected attach-process-error reason, got '{failed.Reason}'.");
+        Require(sw.ElapsedMilliseconds < 800,
+            $"Repeated Attach ProcessError waited for timeout instead of failing early (elapsed={sw.ElapsedMilliseconds}ms).");
+
+        // Next user selection recovers cleanly on Host 3.
+        var recovered = await coordinator.ExecuteLoadAsync(CreateRequest("req-attach-next", 2, @"C:\test\next.pdf", () => true), CancellationToken.None);
+        Require(recovered.Status == PreviewHostLoadStatus.Loaded && recovered.Attempts == 1 && recovered.RecoveryCount == 0 && factory.CreatedHosts.Count == 3,
+            $"Next selection failed to recover after attach retry limit: status={recovered.Status} attempts={recovered.Attempts} hosts={factory.CreatedHosts.Count}");
+        await coordinator.DisposeAsync();
+    }
+
+    private static async Task VerifyPreviewHostServerAttachErrorCarriesRequestIdAsync()
+    {
+        var pipeName = $"FileKakari.TestAttachProcErr.{Guid.NewGuid():N}";
+        using var serverPipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        using var clientPipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        var waitConnTask = serverPipe.WaitForConnectionAsync();
+        await clientPipe.ConnectAsync(2000);
+        await waitConnTask;
+
+        using var server = new PreviewHostServer(pipeName, Process.GetCurrentProcess().Id, "token");
+        using var serverWriter = new StreamWriter(serverPipe, new UTF8Encoding(false), leaveOpen: true);
+        using var clientReader = new StreamReader(clientPipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 1024, leaveOpen: true);
+
+        typeof(PreviewHostServer)
+            .GetField("_pipeServer", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(server, serverPipe);
+        typeof(PreviewHostServer)
+            .GetField("_writer", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(server, serverWriter);
+
+        var processCommand = typeof(PreviewHostServer)
+            .GetMethod("ProcessCommand", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        // Send Attach with an invalid parentHwnd (-1) so CreateWindowEx / AttachToParent throws Win32Exception on STA.
+        var attachJson = JsonSerializer.Serialize(new AttachCommand
+        {
+            RequestId = "req-attach-win32-fail",
+            ParentHwnd = -1,
+            PaneId = "active-pane",
+            WidthPx = 400,
+            HeightPx = 300,
+            DpiX = 1.0,
+            DpiY = 1.0
+        });
+        processCommand.Invoke(server, [attachJson]);
+        server.ProcessPendingStaActions();
+
+        var line = await clientReader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        Require(!string.IsNullOrWhiteSpace(line), "PreviewHostServer did not emit ProcessErrorEventMessage when Attach threw.");
+
+        var evt = JsonSerializer.Deserialize<ProcessErrorEvent>(line!);
+        Require(evt is not null && evt.Type == "ProcessError", $"Expected ProcessError event, got '{line}'.");
+        Require(string.Equals(evt!.RequestId, "req-attach-win32-fail", StringComparison.Ordinal),
+            $"PreviewHostServer Attach ProcessError lost RequestId! Expected 'req-attach-win32-fail', got '{evt.RequestId}'. Line={line}");
+    }
+
     private enum LoadBehaviorResult
     {
         Sent,
@@ -1213,6 +1440,7 @@ internal static class PreviewHostRecoveryChecks
         private int _subscriberCount;
         private event Action<PreviewLoadedEvent>? _previewLoaded;
         private event Action<PreviewFailedEvent>? _previewFailed;
+        private event Action<ProcessErrorEvent>? _processError;
         private event Action<string>? _disconnected;
 
         public FakePreviewHostInstance(int pid)
@@ -1244,6 +1472,12 @@ internal static class PreviewHostRecoveryChecks
         {
             add { _previewFailed += value; Interlocked.Increment(ref _subscriberCount); }
             remove { _previewFailed -= value; Interlocked.Decrement(ref _subscriberCount); }
+        }
+
+        public event Action<ProcessErrorEvent>? ProcessError
+        {
+            add { _processError += value; Interlocked.Increment(ref _subscriberCount); }
+            remove { _processError -= value; Interlocked.Decrement(ref _subscriberCount); }
         }
 
         public event Action<string>? Disconnected
@@ -1306,6 +1540,15 @@ internal static class PreviewHostRecoveryChecks
                 ErrorCode = errorCode,
                 Message = message,
                 ElapsedMs = 8
+            });
+        }
+
+        public void EmitProcessError(string requestId, string message)
+        {
+            _processError?.Invoke(new ProcessErrorEvent
+            {
+                RequestId = requestId,
+                ErrorMessage = message
             });
         }
 

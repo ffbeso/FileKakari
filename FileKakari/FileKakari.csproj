@@ -9,7 +9,6 @@
     <AssemblyName>FileKakari</AssemblyName>
     <RootNamespace>FileKakari</RootNamespace>
     <ApplicationIcon>Assets\FileKakari.ico</ApplicationIcon>
-    <Version>0.2.8-alpha</Version>
     <DefaultItemExcludes>$(DefaultItemExcludes);obj\**;bin\**</DefaultItemExcludes>
   </PropertyGroup>
 
